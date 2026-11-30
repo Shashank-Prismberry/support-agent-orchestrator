@@ -1,7 +1,7 @@
 """Strict domain contracts for proposing and validating Deep request plans."""
 
 import re
-from typing import Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Literal
 
 from pydantic import (
     AfterValidator,
@@ -9,10 +9,18 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    field_validator,
     model_validator,
 )
 
 from support_agent_orchestrator.domain.state import AgentState
+
+if TYPE_CHECKING:
+    from support_agent_orchestrator.domain.execution import DagExecutionState
+
+    _DagExecutionField = DagExecutionState | None
+else:
+    _DagExecutionField = object | None
 
 PlanningDisposition = Literal["ready", "clarification_required", "unsupported"]
 WorkflowDisposition = Literal[
@@ -51,7 +59,12 @@ ClarificationQuestion = Annotated[
 class _PlanningModel(BaseModel):
     """Common strict and immutable configuration for planning contracts."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True, strict=True)
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+        arbitrary_types_allowed=True,
+    )
 
 
 class PlannedTask(_PlanningModel):
@@ -110,27 +123,60 @@ class WorkflowResult(_PlanningModel):
     disposition: WorkflowDisposition
     plan: ValidatedPlan | None = None
     clarification_question: ClarificationQuestion | None = None
+    dag_execution: _DagExecutionField = None
+
+    @field_validator("dag_execution")
+    @classmethod
+    def _validate_dag_execution_type(cls, value: object) -> object:
+        if value is not None:
+            from support_agent_orchestrator.domain.execution import DagExecutionState
+
+            if not isinstance(value, DagExecutionState):
+                raise ValueError(
+                    f"dag_execution must be a DagExecutionState instance, "
+                    f"got {type(value).__name__}"
+                )
+        return value
 
     @model_validator(mode="after")
     def validate_disposition_fields(self) -> "WorkflowResult":
         if self.disposition in {"conversational", "quick", "context"}:
             if self.plan is not None or self.clarification_question is not None:
                 raise ValueError("A conversational/support result cannot contain planning data")
+            if self.dag_execution is not None:
+                raise ValueError("A conversational/support result cannot contain execution data")
         elif self.disposition == "ready":
             if self.plan is None:
                 raise ValueError("A ready workflow result requires a plan")
             if self.clarification_question is not None:
                 raise ValueError("A ready workflow result cannot contain a question")
+            if self.dag_execution is None:
+                raise ValueError("A ready workflow result requires a dag_execution state")
+            from support_agent_orchestrator.domain.execution import DagExecutionState
+
+            if not isinstance(self.dag_execution, DagExecutionState):
+                raise ValueError(
+                    f"dag_execution must be a DagExecutionState instance, "
+                    f"got {type(self.dag_execution).__name__}"
+                )
+            if self.dag_execution.plan != self.plan:
+                raise ValueError("DagExecutionState plan must match WorkflowResult plan")
+            if not self.dag_execution.is_terminal:
+                raise ValueError("WorkflowResult requires a terminal DagExecutionState")
         elif self.disposition == "clarification_required":
             if self.plan is not None:
                 raise ValueError("A clarification workflow result cannot contain a plan")
             if self.clarification_question is None:
                 raise ValueError("A clarification workflow result requires a question")
+            if self.dag_execution is not None:
+                raise ValueError("A clarification workflow result cannot contain execution data")
         elif self.disposition == "unsupported":
             if self.plan is not None:
                 raise ValueError("An unsupported workflow result cannot contain a plan")
             if self.clarification_question is not None:
                 raise ValueError("An unsupported workflow result cannot contain a question")
+            if self.dag_execution is not None:
+                raise ValueError("An unsupported workflow result cannot contain execution data")
         return self
 
 
