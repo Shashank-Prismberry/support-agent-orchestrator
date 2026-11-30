@@ -626,8 +626,10 @@ def test_graph_compiles_with_dag_executor_node_and_planner_conditional_edges() -
         dag_scheduler=unused_dag_scheduler(),
     )
     assert "dag_executor" in graph._graph.nodes
+    assert "aggregator" in graph._graph.nodes
     assert "planner" in graph._graph.nodes
-    assert ("dag_executor", "__end__") in graph._graph.builder.edges
+    assert ("dag_executor", "aggregator") in graph._graph.builder.edges
+    assert ("aggregator", "__end__") in graph._graph.builder.edges
     planner_branch = graph._graph.builder.branches.get("planner")
     assert planner_branch is not None
     assert any(
@@ -1049,3 +1051,108 @@ def test_graph_rejects_non_dag_scheduler() -> None:
             specialists=fake_specialists(),
             dag_scheduler="not-a-scheduler",  # type: ignore[arg-type]
         )
+
+
+def test_graph_rejects_non_result_aggregator() -> None:
+    with pytest.raises(TypeError, match="result_aggregator must be a ResultAggregator instance"):
+        build_orchestration_graph(
+            DeterministicRouter("triage"),
+            analyzer=DeterministicAnalyzer(),
+            planning_service=unused_planning_service(),
+            conversational_generator=unused_conversational_generator(),
+            specialists=fake_specialists(),
+            dag_scheduler=unused_dag_scheduler(),
+            result_aggregator="not-an-aggregator",  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.asyncio
+async def test_deep_workflow_appends_aimessage_and_preserves_public_state(
+    trusted_context, user_message
+) -> None:
+    plan = _make_sample_plan()
+    terminal_state = _make_terminal_execution_state(plan)
+    scheduler = FakeDagScheduler(result=terminal_state)
+
+    class ReadyPlanner:
+        async def plan(self, request: PlanningInput) -> PlanProposal:
+            return PlanProposal(
+                disposition="ready",
+                tasks=plan.tasks,
+            )
+
+    graph = build_orchestration_graph(
+        DeterministicRouter("triage"),
+        analyzer=DeterministicAnalyzer(
+            RequestAnalysis(mode="deep", intent="general_support", requested_outcomes=("Done",))
+        ),
+        planning_service=PlanningService(ReadyPlanner()),
+        conversational_generator=unused_conversational_generator(),
+        specialists=fake_specialists(),
+        dag_scheduler=scheduler,
+    )
+
+    result = await graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+
+    assert result.disposition == "ready"
+    assert result.plan == plan
+    assert result.dag_execution is not None
+    assert result.dag_execution.is_terminal is True
+    assert result.aggregated_outcome is not None
+    assert result.aggregated_outcome.disposition == "completed"
+
+    # Exactly 4 public state fields
+    assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
+    # Exactly one AIMessage appended, original user message preserved
+    assert len(result.state["messages"]) == 2
+    assert result.state["messages"][0].content == user_message.content
+    assert result.state["messages"][1].content.startswith("I have completed your request:")
+
+
+@pytest.mark.asyncio
+async def test_deep_workflow_response_synthesis_generator_fallback(
+    trusted_context, user_message
+) -> None:
+    class FailingGenerator:
+        async def generate(self, request: GenerationRequest) -> object:
+            raise RuntimeError("Generator backend crashed")
+
+    plan = _make_sample_plan()
+    terminal_state = _make_terminal_execution_state(plan)
+    scheduler = FakeDagScheduler(result=terminal_state)
+
+    class ReadyPlanner:
+        async def plan(self, request: PlanningInput) -> PlanProposal:
+            return PlanProposal(
+                disposition="ready",
+                tasks=plan.tasks,
+            )
+
+    from support_agent_orchestrator.application.response_synthesis import ResponseSynthesisService
+
+    synthesizer = ResponseSynthesisService(FailingGenerator())  # type: ignore[arg-type]
+
+    graph = build_orchestration_graph(
+        DeterministicRouter("triage"),
+        analyzer=DeterministicAnalyzer(
+            RequestAnalysis(mode="deep", intent="general_support", requested_outcomes=("Done",))
+        ),
+        planning_service=PlanningService(ReadyPlanner()),
+        conversational_generator=unused_conversational_generator(),
+        specialists=fake_specialists(),
+        dag_scheduler=scheduler,
+        response_synthesizer=synthesizer,
+    )
+
+    result = await graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+
+    assert result.disposition == "ready"
+    assert result.aggregated_outcome is not None
+    assert result.aggregated_outcome.disposition == "completed"
+    # Even though generator failed, deterministic fallback produced valid response
+    assert len(result.state["messages"]) == 2
+    assert result.state["messages"][1].content.startswith("I have completed your request:")

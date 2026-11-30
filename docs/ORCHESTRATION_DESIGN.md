@@ -3,7 +3,7 @@
 **Status:** Approved architectural direction; illustrative contracts below require implementation-level review.
 **Authority:** This document is subordinate to `docs/CONTRACTS.md` and `IMPLEMENTATION_PLAN.md`.
 
-**Implementation status:** Proposed ORCH-P1, ORCH-P2, and ORCH-P3 are complete. Current Deep handling executes validated plans via `DagScheduler` and produces a terminal `DagExecutionState` in `WorkflowResult.dag_execution`. ORCH-P4 result aggregation and customer response generation remain future work. AGT-2.1 external MCP/RAG adapter integration remains not started.
+**Implementation status:** Proposed ORCH-P1, ORCH-P2, ORCH-P3, and ORCH-P4 are complete. Current Deep handling executes validated plans via `DagScheduler`, aggregates terminal outcomes via `AggregationService`, and synthesizes a customer-facing response via `ResponseSynthesisService` producing a terminal `DagExecutionState` and `AggregatedExecutionOutcome` in `WorkflowResult`. P4 implementation is verified locally and uncommitted. AGT-2.1 external MCP/RAG adapter integration remains not started.
 
 ## 1. Purpose
 
@@ -69,7 +69,7 @@ START -> sanitize/trusted context -> Analyzer -> Planner
 
 Only the central orchestrator dispatches tasks. Specialists do not call each other. Independent ready tasks may run concurrently; dependent tasks wait for successful prerequisites.
 
-This is the target Deep workflow. The implemented ORCH-P2 path currently stops after planning and deterministic plan validation, returning the result through `WorkflowResult`. It does not reach the Workflow Orchestrator, specialist tasks, or Aggregator.
+This is the target Deep workflow. The implemented ORCH-P1 through ORCH-P4 path executes planned specialist DAGs, validates status progression, aggregates terminal outcomes, validates citations against authoritative evidence sets, and synthesizes a customer-facing `AIMessage` via `ResponseSynthesisService` returning the outcome through `WorkflowResult`. Tasks remain provider-independent and do not invoke external MCP/RAG adapters directly.
 
 ## 4. Classification model (illustrative)
 

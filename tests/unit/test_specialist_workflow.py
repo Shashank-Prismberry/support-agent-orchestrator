@@ -459,8 +459,12 @@ async def test_deep_ready_returns_validated_plan_only(trusted_context, user_mess
     assert result.dag_execution.plan == result.plan
     assert result.dag_execution.task_statuses["task-1"] == "succeeded"
     assert result.dag_execution.task_results["task-1"].summary == "knowledge task result"
-    assert result.state["messages"][-1].content == user_message.content
-    assert len(result.state["messages"]) == 1
+    assert len(result.state["messages"]) == 2
+    assert result.state["messages"][0].content == user_message.content
+    assert isinstance(result.state["messages"][-1], AIMessage)
+    assert "completed your request" in result.state["messages"][-1].content
+    assert result.aggregated_outcome is not None
+    assert result.aggregated_outcome.disposition == "completed"
     assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
     assert analyzer.calls == planner.calls == planning_service.calls == 1
     assert router.calls == 0
@@ -573,8 +577,12 @@ async def test_deep_partial_failure_preserves_independent_branches_and_blocks_de
 
     # 6. Public AgentState contains exactly the 4 allowed fields (no private state leaks)
     assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
-    assert len(result.state["messages"]) == 1
-    assert result.state["messages"][-1].content == user_message.content
+    assert len(result.state["messages"]) == 2
+    assert result.state["messages"][0].content == user_message.content
+    assert isinstance(result.state["messages"][-1], AIMessage)
+    assert "partially complete your request" in result.state["messages"][-1].content
+    assert result.aggregated_outcome is not None
+    assert result.aggregated_outcome.disposition == "partial_failure"
 
     # 7. Conversational specialist nodes were not called (bypassed for DAG execution)
     assert sum(node._generator.calls for node in specialists.values()) == 0
@@ -834,3 +842,151 @@ def test_graph_rejects_non_dag_scheduler() -> None:
             specialists=specialist_set(),
             dag_scheduler=object(),  # type: ignore[arg-type]
         )
+
+
+@pytest.mark.asyncio
+async def test_deep_diamond_dag_full_success_end_to_end(trusted_context, user_message) -> None:
+    # A -> B, C -> D diamond DAG
+    proposal = PlanProposal(
+        disposition="ready",
+        tasks=(
+            PlannedTask(
+                task_id="A",
+                specialist="knowledge",
+                objective="Retrieve base facts",
+                expected_outputs=("Base facts",),
+            ),
+            PlannedTask(
+                task_id="B",
+                specialist="knowledge",
+                objective="Branch 1 policy check",
+                expected_outputs=("Policy 1",),
+                depends_on=("A",),
+            ),
+            PlannedTask(
+                task_id="C",
+                specialist="knowledge",
+                objective="Branch 2 policy check",
+                expected_outputs=("Policy 2",),
+                depends_on=("A",),
+            ),
+            PlannedTask(
+                task_id="D",
+                specialist="billing",
+                objective="Synthesize policies into refund guidance",
+                expected_outputs=("Guidance",),
+                depends_on=("B", "C"),
+            ),
+        ),
+    )
+
+    class FastGenerator(AgentResponseGenerator):
+        async def generate(self, request: GenerationRequest) -> object:
+            return "Task completed with verified result."
+
+    dispatcher = SpecialistTaskDispatcher(
+        generators={"knowledge": FastGenerator(), "billing": FastGenerator()}
+    )
+    scheduler = DagScheduler(dispatcher)
+
+    graph = build_orchestration_graph(
+        Router("triage"),
+        analyzer=Analyzer("deep"),
+        planning_service=TrackingPlanningService(FakePlanner(proposal)),
+        conversational_generator=Generator("conversation"),
+        specialists=specialist_set(),
+        dag_scheduler=scheduler,
+    )
+
+    result = await graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+
+    assert result.disposition == "ready"
+    assert result.dag_execution is not None
+    assert result.dag_execution.is_terminal is True
+    assert all(status == "succeeded" for status in result.dag_execution.task_statuses.values())
+
+    # Aggregated outcome disposition
+    assert result.aggregated_outcome is not None
+    assert result.aggregated_outcome.disposition == "completed"
+    assert len(result.aggregated_outcome.task_outcomes) == 4
+
+    # Exactly 4 public state fields, exactly 1 final response appended
+    assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
+    assert len(result.state["messages"]) == 2
+    assert "I have completed your request:" in result.state["messages"][-1].content
+
+
+@pytest.mark.asyncio
+async def test_deep_diamond_dag_total_failure_end_to_end(trusted_context, user_message) -> None:
+    # A fails -> B and C blocked -> D blocked
+    proposal = PlanProposal(
+        disposition="ready",
+        tasks=(
+            PlannedTask(
+                task_id="A",
+                specialist="knowledge",
+                objective="Retrieve base facts",
+                expected_outputs=("Base facts",),
+            ),
+            PlannedTask(
+                task_id="B",
+                specialist="knowledge",
+                objective="Branch 1",
+                expected_outputs=("Policy 1",),
+                depends_on=("A",),
+            ),
+            PlannedTask(
+                task_id="C",
+                specialist="knowledge",
+                objective="Branch 2",
+                expected_outputs=("Policy 2",),
+                depends_on=("A",),
+            ),
+            PlannedTask(
+                task_id="D",
+                specialist="billing",
+                objective="Final step",
+                expected_outputs=("Guidance",),
+                depends_on=("B", "C"),
+            ),
+        ),
+    )
+
+    class FailingRootGenerator(AgentResponseGenerator):
+        async def generate(self, request: GenerationRequest) -> object:
+            raise RuntimeError("Database outage")
+
+    dispatcher = SpecialistTaskDispatcher(
+        generators={"knowledge": FailingRootGenerator(), "billing": FailingRootGenerator()}
+    )
+    scheduler = DagScheduler(dispatcher)
+
+    graph = build_orchestration_graph(
+        Router("triage"),
+        analyzer=Analyzer("deep"),
+        planning_service=TrackingPlanningService(FakePlanner(proposal)),
+        conversational_generator=Generator("conversation"),
+        specialists=specialist_set(),
+        dag_scheduler=scheduler,
+    )
+
+    result = await graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+
+    assert result.disposition == "ready"
+    assert result.dag_execution is not None
+    assert result.dag_execution.task_statuses["A"] == "failed"
+    assert result.dag_execution.task_statuses["B"] == "blocked"
+    assert result.dag_execution.task_statuses["C"] == "blocked"
+    assert result.dag_execution.task_statuses["D"] == "blocked"
+
+    # Aggregated outcome disposition is failed
+    assert result.aggregated_outcome is not None
+    assert result.aggregated_outcome.disposition == "failed"
+
+    # Exactly one AIMessage explaining failure
+    assert len(result.state["messages"]) == 2
+    assert "unable to complete your request" in result.state["messages"][-1].content
