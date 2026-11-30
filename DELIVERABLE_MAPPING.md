@@ -98,7 +98,7 @@ Checks: persona switch uses approved identity flow; streaming displays correctly
 
 ## Proposed workflow-orchestration workstream (not official AGT tasks)
 
-**Status:** Architectural direction approved by project user. ORCH-P1 and ORCH-P2 are implemented; ORCH-P3 and ORCH-P4 are not started. These are proposed workstreams, not official AGT deliverables or team-assigned tasks.
+**Status:** Architectural direction approved by project user. ORCH-P1, ORCH-P2, and ORCH-P3 are implemented and verified; ORCH-P4 is pending as the next planned milestone. These are proposed workstreams, not official AGT deliverables or team-assigned tasks.
 
 ### ORCH-P1 — Request Analysis and Mode Routing
 
@@ -141,21 +141,32 @@ Acceptance:
 
 ### ORCH-P3 — Workflow Execution and Specialist Task Contract
 
-**Status:** Not started. Owns future task execution and scheduling.
+**Status:** Complete (P3.1–P3.5.2).
 
-Scope:
-- Define separate per-run execution state.
-- Add central DAG scheduler and task lifecycle.
-- Dispatch specialist tasks through a provider/transport-independent interface.
-- Support bounded parallel ready tasks, dependency handling, timeouts and safe partial failure.
+Implementation:
+- P3.1 — Execution domain contracts: `domain/execution.py` (`TaskResult`, `DagExecutionState`, `EvidenceRef`, `ALLOWED_TRANSITIONS`, `SafeErrorCode`, `TaskStatus`).
+- P3.2 — Specialist task execution port and dispatcher: `ports/execution.py` (`SpecialistTaskRequest`, `SpecialistTaskExecutor`), `application/specialist_executor.py` (`SpecialistTaskDispatcher`), prompt framing with untrusted dependency boundaries, output length truncation.
+- P3.3 — DAG scheduler: `application/scheduler.py` (`DagScheduler`), dependency resolution, bounded concurrency via semaphore, task timeouts, workflow deadlines, worker task cleanup on cancellation/timeout.
+- P3.4 — LangGraph integration: `graph/workflow.py`, `domain/planning.py`, private `_WorkflowState`, explicit `DagScheduler` dependency injection in `build_orchestration_graph`, DAG executor node, routing from ready plans, extraction of terminal `DagExecutionState` into `WorkflowResult`, preservation of 4-field `AgentState`.
+- P3.5.1/P3.5.2 — Reliability and regression tests: diamond DAG partial/simultaneous/sequential failure combinations with deterministic `asyncio.Event` synchronization, worker cancellation isolation, and end-to-end LangGraph partial failure execution.
+
+Tests:
+- Domain contracts: `tests/unit/test_execution_domain.py`
+- Specialist executor: `tests/unit/test_specialist_executor.py`
+- Scheduler: `tests/unit/test_scheduler.py`
+- LangGraph integration: `tests/unit/test_workflow.py`, `tests/unit/test_specialist_workflow.py`, `tests/unit/test_planning.py`
 
 Acceptance:
 - Specialists cannot invoke one another or mutate the plan.
 - Dependencies execute in order; independent tasks can run concurrently within limits.
 - Failed prerequisites block dependents; unrelated work may continue safely.
 - State merging is deterministic and checkpoint data is bounded.
+- Zero direct database access, zero MCP/RAG model leaks, and zero HITL refund gate bypass.
+- Comprehensive audit verdict: PASS with zero confirmed defects.
 
 ### ORCH-P4 — Aggregation and Reliability
+
+**Status:** Pending (Next planned orchestration milestone).
 
 Scope:
 - Add Aggregator over validated task outcomes/evidence.

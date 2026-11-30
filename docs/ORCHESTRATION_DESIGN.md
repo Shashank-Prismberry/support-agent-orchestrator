@@ -3,7 +3,7 @@
 **Status:** Approved architectural direction; illustrative contracts below require implementation-level review.
 **Authority:** This document is subordinate to `docs/CONTRACTS.md` and `IMPLEMENTATION_PLAN.md`.
 
-**Implementation status:** Proposed ORCH-P1 and ORCH-P2 are complete. Current Deep handling produces a validated plan, clarification outcome, or safe unsupported outcome only; it does not execute or schedule tasks. ORCH-P3/P4 execution and aggregation remain future work. AGT-2.1 external MCP/RAG adapter integration remains not started.
+**Implementation status:** Proposed ORCH-P1, ORCH-P2, and ORCH-P3 are complete. Current Deep handling executes validated plans via `DagScheduler` and produces a terminal `DagExecutionState` in `WorkflowResult.dag_execution`. ORCH-P4 result aggregation and customer response generation remain future work. AGT-2.1 external MCP/RAG adapter integration remains not started.
 
 ## 1. Purpose
 

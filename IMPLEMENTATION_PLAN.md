@@ -112,7 +112,7 @@ START
 
 The orchestrator is the only component that schedules tasks. It runs independent ready tasks concurrently within a configured bound. A task becomes ready only when all dependencies have succeeded. Failed prerequisites block dependent tasks; unrelated tasks may continue when safe. The workflow terminates when every task is terminal or a workflow bound is reached.
 
-**Current implementation status:** ORCH-P2 currently ends after producing a validated plan (or a clarification/unsupported outcome). It does not execute or schedule tasks, invoke specialists for Deep requests, or aggregate task results. These are proposed ORCH-P3/P4 responsibilities. AGT-2.1 MCP/RAG adapters and external integrations remain not started and are tracked separately.
+**Current implementation status:** ORCH-P1, ORCH-P2, and ORCH-P3 are implemented and verified. The workflow executes Deep DAG plans via `DagScheduler` and produces a terminal `DagExecutionState` inside `WorkflowResult`. It does not aggregate task results or generate final customer-facing responses; those are proposed ORCH-P4 responsibilities. AGT-2.1 MCP/RAG adapters and external integrations remain not started and are tracked separately.
 
 Use one central LangGraph with ordinary nodes and explicit conditional transitions initially. Do not add individual specialist subgraphs unless separately approved.
 
@@ -274,16 +274,16 @@ Official AGT tasks remain unchanged and in their existing order:
 Separately proposed orchestration work (IDs below are placeholders, not official AGT IDs):
 - **ORCH-P1 — Request Analysis and Mode Routing (complete):** typed four-mode analysis, sanitized bounded analyzer input, Conversational response routing, and Quick/Context routing while preserving the one-specialist path with bounded session history.
 - **ORCH-P2 — Deep Planning and Plan Validation (complete, P2.1–P2.6):** strict task/planning contracts, provider-independent Planner port, analyzer-input reuse, deterministic task/dependency DAG validation, application PlanningService and plan-only graph integration. Planned tasks contain IDs, specialist assignments, objectives, expected outputs and dependencies; no capability names or arguments. Bounds include 10 tasks, dependency depth 5, 10 expected outputs per task, 500-character objectives and 300-character expected outputs. Deep tasks are not executed.
-- **ORCH-P3 — Workflow Execution and Specialist Task Contract:** execution state, scheduler, bounded concurrency, specialist task interface and task result collection.
-- **ORCH-P4 — Aggregation and Reliability:** aggregation, partial results, timeouts, failure semantics, checkpoint/persistence policy and end-to-end regression.
+- **ORCH-P3 — Workflow Execution and Specialist Task Contract (complete, P3.1–P3.5.2):** execution domain contracts (`TaskResult`, `DagExecutionState`, `EvidenceRef`), provider-independent specialist task execution port and dispatcher (`SpecialistTaskDispatcher`), central DAG scheduler (`DagScheduler`) with bounded concurrency, individual task timeouts, workflow deadlines, deterministic state transitions, worker cancellation cleanup, and LangGraph integration with explicit scheduler injection. Tested across diamond DAGs, sequential/simultaneous failures, and worker cancellation isolation.
+- **ORCH-P4 — Aggregation and Reliability (pending):** aggregation, partial results, customer-facing response generation, timeouts, failure semantics, checkpoint/persistence policy and end-to-end regression.
 
-ORCH-P1/P2 are proposed workstreams, separate from the official AGT deliverables. Their completion does not change official AGT statuses. In particular, AGT-2.1 external MCP/RAG adapter integration remains not started.
+ORCH-P1/P2/P3 are proposed workstreams, separate from the official AGT deliverables. Their completion does not change official AGT statuses. In particular, AGT-2.1 external MCP/RAG adapter integration remains not started.
 
 Recommended sequencing:
 1. Complete/review AGT-2.1 capability contracts and adapters, with refund invocation safely gated pending AGT-3.1.
 2. Establish the approved durable persistence foundation before AGT-3.1 relies on HITL interruption/resumption.
 3. Continue official AGT-3.1/3.2/4.1/4.2 in their agreed order.
-4. Continue ORCH-P3/P4 only as separately approved, tracked workstreams; completed ORCH-P1/P2 and future ORCH work are not mandatory prerequisites for AGT-3.1.
+4. Continue ORCH-P4 as the next planned orchestration milestone; completed ORCH-P1/P2/P3 and future ORCH work are not mandatory prerequisites for AGT-3.1.
 
 The team may choose to interleave the ORCH work with AGT-2.1, but that scheduling choice does not change official AGT definitions. Do not mark any proposed work complete until implemented and verified.
 

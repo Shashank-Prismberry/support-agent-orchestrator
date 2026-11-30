@@ -1,6 +1,6 @@
 # Support Agent Orchestrator — Project Handoff
 
-**Snapshot date:** 2026-11-27
+**Snapshot date:** 2026-11-30
 **Purpose:** Self-contained status and continuation guide for a new coding agent.
 
 ## A. Project overview
@@ -11,10 +11,10 @@ The intended stack is Python 3.12, LangGraph, FastAPI/SSE, Pydantic Settings, SQ
 
 The repository uses Ports and Adapters. Important directories:
 
-- `src/support_agent_orchestrator/domain/` — typed domain contracts and state.
+- `src/support_agent_orchestrator/domain/` — typed domain contracts, execution state, and state models.
 - `src/support_agent_orchestrator/ports/` — provider-independent interfaces.
-- `src/support_agent_orchestrator/application/` — application services and node behavior.
-- `src/support_agent_orchestrator/graph/` — central LangGraph construction.
+- `src/support_agent_orchestrator/application/` — application services, node behavior, scheduler, and specialist dispatcher.
+- `src/support_agent_orchestrator/graph/` — central LangGraph construction and workflow facade.
 - `src/support_agent_orchestrator/infrastructure/` — PostgreSQL and adapters.
 - `migrations/` — Agent-owned Alembic history.
 - `tests/unit/` and `tests/integration/` — isolated and PostgreSQL-backed tests.
@@ -22,7 +22,7 @@ The repository uses Ports and Adapters. Important directories:
 
 There is not yet a FastAPI app, API transport, worker process, or runnable service entry point. The `api/` and `agents/` packages do not constitute a deployed API/worker implementation.
 
-## B. Current implementation status
+## B. Current milestone and implementation status
 
 Official AGT names and order below are unchanged. ORCH labels remain proposed workstreams, not official AGT IDs.
 
@@ -36,12 +36,12 @@ Official AGT names and order below are unchanged. ORCH labels remain proposed wo
 | AGT-4.1 — Adversarial Red-Teaming Suite | Not started | Existing unit tests cover component behavior, not the complete adversarial suite | Add cross-tenant, prompt-injection, capability, and approval-boundary tests. |
 | AGT-4.2 — Interactive Demo UI | Not started | No UI | Choose the approved UI approach when this deliverable starts. |
 | ORCH-P1 — Request Analysis and Mode Routing (proposed) | Implemented; covered by full suite | `domain/request_analysis.py`, `ports/analysis.py`, `application/request_analysis.py`, `graph/workflow.py`; `test_request_analysis.py`, `test_request_analyzer_port.py` | Evaluate classification quality with a real approved Analyzer provider. |
-| ORCH-P2 — Deep Planning and Plan Validation (proposed) | Implemented; covered by full suite | `domain/planning.py`, `ports/planning.py`, `application/planning.py`, `graph/workflow.py`; `test_plan_validation.py`, `test_planning*.py` | Deep currently stops after a validated plan. It does not run tasks. |
-| ORCH-P3 — Workflow Execution and Specialist Task Contract (proposed) | Not started | No scheduler or worker | Design/implement separately; not an official AGT prerequisite unless formally approved. |
-| ORCH-P4 — Aggregation and Reliability (proposed) | Not started | No task-result aggregator | Design/implement separately; include partial failure, retries, deadlines, and recovery. |
+| ORCH-P2 — Deep Planning and Plan Validation (proposed) | Implemented; covered by full suite | `domain/planning.py`, `ports/planning.py`, `application/planning.py`, `graph/workflow.py`; `test_plan_validation.py`, `test_planning*.py` | Deep plans validated deterministically. |
+| ORCH-P3 — Workflow Execution and Specialist Task Contract (proposed) | Implemented; covered by full suite (Commit `3875876`) | `domain/execution.py`, `ports/execution.py`, `application/specialist_executor.py`, `application/scheduler.py`, `graph/workflow.py`; `test_execution_domain.py`, `test_specialist_executor.py`, `test_scheduler.py`, `test_specialist_workflow.py` | Completed. Executes Deep DAG plans through injected scheduler; returns terminal `DagExecutionState`. |
+| ORCH-P4 — Aggregation and Reliability (proposed) | Pending (Next planned orchestration milestone) | No task-result aggregator | Design/implement result aggregator, customer response synthesis, partial result presentation, and end-to-end regression. |
 | Agent PostgreSQL acceptance foundation (no official AGT ID) | Implemented and locally integration-tested | `domain/acceptance.py`, `ports/acceptance.py`, `application/acceptance.py`, `infrastructure/acceptance.py`, `infrastructure/acceptance_tables.py`, `infrastructure/database.py`, `infrastructure/migrations.py`, `config/settings.py`, `migrations/env.py` | This is not job dispatch, a worker, checkpointing, SSE persistence, or the full memory system. |
 
-Closeout verification on this snapshot: PostgreSQL integration suite **18 passed**; complete suite **349 passed**; Ruff check and formatting passed for Orchestrator source/tests/migrations; `uv lock --check` passed.
+Closeout verification on this snapshot: complete unit test suite **537 passed** in 1.29s; Ruff check and formatting passed across all 64 Orchestrator source, test, and migration files; `uv lock --check` passed. Implementation commit reference: `3875876` (`feat(orchestrator): implement DAG execution engine`).
 
 ## C. Architecture and approved decisions
 
@@ -50,12 +50,14 @@ Closeout verification on this snapshot: PostgreSQL integration suite **18 passed
 - One PostgreSQL server hosts separate databases: Backend `support_ai_db`; Agent `orchestrator_db`. Agent persistence belongs in `orchestrator_db.orchestrator` only.
 - Backend/MCP remains authoritative for business operations and permissions. RAG is a separate external service, not MCP; retrieval uses the shared `KnowledgeRetriever` boundary and `retrieve_kb(query, limit=5)` contract.
 - The six MCP tools remain exactly `get_ticket_details`, `search_tickets`, `create_ticket`, `update_ticket_status`, `add_internal_note`, and `issue_refund`. No MCP adapter is implemented.
-- `AgentState` remains exactly `messages`, `user_context`, `active_agent`, and `approval_status`.
-- Conversational requests use a lightweight response route. Quick and Context use Analyzer → Supervisor → exactly one specialist. Deep currently produces a validated plan only; no scheduler/task execution/aggregation exists.
+- `AgentState` remains strictly the 4-field conversation state: `messages`, `user_context`, `active_agent`, and `approval_status`. Private workflow state (`_WorkflowState`) encapsulates `analyzed_request`, `planning_result`, and `dag_execution_state`.
+- Conversational requests use a lightweight response route. Quick and Context use Analyzer → Supervisor → exactly one specialist. Deep executes planned specialist DAGs via `DagScheduler` and produces a terminal `DagExecutionState` in `WorkflowResult.dag_execution`. Aggregation of task results into final responses is ORCH-P4.
+- `DagScheduler` enforces deterministic task dispatch, dependency resolution, bounded concurrency via semaphore, individual task timeouts, workflow deadlines, and clean worker cancellation cleanup.
+- Specialist task prompt framing strictly separates task objectives from untrusted dependency context (`--- BEGIN UNTRUSTED DEPENDENCY CONTEXT ---`) and bounds summary lengths.
 - One active execution per trusted conversation scope is enforced by the acceptance adapter using a transaction-scoped PostgreSQL advisory lock. `user_id`, `conversation_id`, and LangGraph `thread_id` remain distinct.
 - Atomic request acceptance persists one inbound session message, one accepted execution, one scoped idempotency record, and dispatch eligibility transactionally. Request IDs are supplied by the caller; the Agent does not invent them.
 - The memory architecture has three conceptual tiers: Company Memory through external RAG; Account Memory scoped by `(org_id, user_id)`; Session Memory scoped by conversation/thread. Persistent memory retrieval/storage and Context Assembly are not implemented. The acceptance `session_messages` table is only an inbound-turn persistence foundation, not a complete memory system.
-- Approved Context Assembly design distinguishes sanitized Analyzer context loaded before classification from Specialist context selected after routing. The latter is not a wholesale copy of Analyzer input. Quick defaults to the current request plus relevant eligible Company Memory; Context can use relevant Session Memory, eligible confirmed Account preferences, and relevant Company Memory. Conversational and the current plan-only Deep route do no post-analysis memory retrieval. Triage and Billing can receive supplied Company Memory passages but cannot invoke RAG independently; Knowledge uses the shared retrieval boundary.
+- Approved Context Assembly design distinguishes sanitized Analyzer context loaded before classification from Specialist context selected after routing. The latter is not a wholesale copy of Analyzer input. Quick defaults to the current request plus relevant eligible Company Memory; Context can use relevant Session Memory, eligible confirmed Account preferences, and relevant Company Memory. Conversational and the current Deep route do no post-analysis memory retrieval. Triage and Billing can receive supplied Company Memory passages but cannot invoke RAG independently; Knowledge uses the shared retrieval boundary.
 - Initial Account Memory is restricted to explicit, non-sensitive, user-confirmed preferences. Inferred profiles, support-history patterns, Backend-owned facts, and authorization data are excluded.
 - Inbound request idempotency uses a caller-supplied stable request ID scoped by trusted organization/user/conversation and a versioned canonical payload fingerprint (currently implementation version 1). Same-key/same-payload returns the original execution; same-key/different-payload conflicts without changing the original record. This does not establish exactly-once behavior for external services; operation-level idempotency/reconciliation remains future work.
 - Checkpoints are separate from session-message and memory persistence. No LangGraph PostgreSQL checkpointer dependency or implementation is present.
@@ -64,9 +66,9 @@ Closeout verification on this snapshot: PostgreSQL integration suite **18 passed
 
 ### Current vs future
 
-Implemented: four-mode request analysis/routing, plan-only Deep planner and validation, specialist context bounds, provider-independent RAG retrieval boundary, atomic PostgreSQL request acceptance, Alembic migration, environment configuration, and unit/integration tests.
+Implemented: four-mode request analysis/routing, Deep planner and validation, DAG execution engine with `DagScheduler` and `SpecialistTaskDispatcher`, LangGraph DAG executor node and terminal execution state projection into `WorkflowResult`, specialist context bounds, provider-independent RAG retrieval boundary, atomic PostgreSQL request acceptance, Alembic migration, environment configuration, and unit/integration tests (537 passing).
 
-Designed but not implemented: API/worker split, authenticated Backend API integration, external MCP/RAG adapters, durable job dispatch/leases, LangGraph checkpointing, SSE status/event persistence, full Context Assembly, Session summaries/compaction/retrieval, Account Preference persistence, and full memory lifecycle.
+Designed but not implemented: ORCH-P4 result aggregation / customer response synthesis, API/worker split, authenticated Backend API integration, external MCP/RAG adapters, durable job dispatch/leases, LangGraph checkpointing, SSE status/event persistence, full Context Assembly, Session summaries/compaction/retrieval, Account Preference persistence, and full memory lifecycle.
 
 ## D. Database architecture and current state
 
@@ -147,7 +149,7 @@ Run the PostgreSQL suite serially; do not add parallel execution against the sha
 4. **AGT-3.2:** Implement safe permission-denial/refusal mapping once Backend/MCP errors are integrated.
 5. **AGT-4.1:** Build adversarial tests across the approved personas, tenant boundaries, untrusted content, tool access, and approval rules.
 6. **AGT-4.2:** Implement the approved interactive demo UI with authenticated identity flow and safe approval controls.
-7. **ORCH-P3/P4 (proposed, not official):** Separately design task execution/scheduling, aggregation, and reliability. Do not treat them as official AGT prerequisites absent formal approval.
+7. **ORCH-P4 (proposed, next planned milestone):** Separately design and implement task-result aggregation, customer-facing response synthesis, and reliability. Do not treat as official AGT prerequisites absent formal approval.
 8. **Three-tier memory (deferred):** Implement Session/Account Memory and Context Assembly only after lifecycle/privacy/storage decisions are approved. Initial Account Memory scope is explicit, non-sensitive, user-confirmed preferences only.
 
 External approvals still needed include RAG authentication/context propagation; MCP transport/error behavior and final allowlists; Backend/API inbound idempotency identity contract; Product retention/cancellation policies; and checkpoint/recovery policies. Preserve all owner boundaries described in `docs/CONTRACTS.md`.

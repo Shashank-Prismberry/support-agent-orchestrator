@@ -1,9 +1,9 @@
 # Project Progress — Support Agent Orchestrator
 
-**Last updated:** 2026-11-27
+**Last updated:** 2026-11-30
 **Overall status:** AGT-1.1 and AGT-1.2 complete; AGT-2.1 not started
 **Current official deliverable:** AGT-2.1 — RAG & MCP Tool Wiring
-**Architecture direction:** Conversational/Quick/Context/Deep workflow orchestration approved as a proposed project direction. ORCH-P1 and ORCH-P2 are implemented; ORCH-P3 and ORCH-P4 remain unstarted.
+**Architecture direction:** Conversational/Quick/Context/Deep workflow orchestration approved as a proposed project direction. ORCH-P1, ORCH-P2, and ORCH-P3 are implemented and verified; ORCH-P4 remains unstarted as the next planned orchestration milestone.
 
 ## Decisions established
 
@@ -22,7 +22,7 @@
 - Conversational messages use a lightweight response path with no Supervisor or specialist invocation.
 - Quick/Context use Supervisor → exactly one specialist.
 - Specialist generation includes bounded, sanitized Human/AI session history and excludes System/Tool messages.
-- Deep currently uses Planner → validated plan and returns a plan-only result. Task execution, scheduling and aggregation are future proposed work.
+- Deep uses Planner → validated plan → central DAG execution engine (`DagScheduler`). Task execution and scheduling are completed in ORCH-P3; aggregation and customer response generation are future proposed work in ORCH-P4.
 - Capability layer is independent of MCP transport; only six contract-defined MCP tools and `retrieve_kb` are currently in scope.
 - Backend/MCP authorization and tenant isolation remain authoritative.
 - Refund approval requirements remain intact; AGT-3.1 owns HITL interrupt/checkpoint/approval/resume.
@@ -68,7 +68,14 @@
   - P2.6 — Integrated planning into the graph and standardized public outcomes through `WorkflowResult`.
   - Scope — Deep requests return a validated plan, clarification outcome or safe unsupported outcome. Tasks are not executed; no scheduler, MCP/RAG adapter or external integration was added.
   - Verification — Complete test suite: 261 passed; Ruff lint and formatting checks on the changed Python files passed.
-- Approved architecture reconciliation on the ORCH-P2 branch adds the Conversational route, requires all three specialist nodes, bounds specialist session history, and defines the shared RAG retrieval boundary. Deep remains plan-only; no memory stores, RAG adapter, MCP integration or capability execution were added.
+- Proposed ORCH-P3 — DAG Execution Engine completed separately from the official AGT deliverables (Commit `3875876` on branch `feature/ORCH-P3-dag-execution`, merged to `main`):
+  - P3.1 — Added execution domain contracts (`domain/execution.py`): strict immutable models (`TaskResult`, `DagExecutionState`, `EvidenceRef`), validated state transitions via `ALLOWED_TRANSITIONS`, safe error codes, and blocker tracking.
+  - P3.2 — Added specialist task execution contracts and dispatcher (`ports/execution.py`, `application/specialist_executor.py`): provider-independent port, bounded dependency summaries, untrusted dependency prompt boundaries, output truncation, provider failure mapping, and cancellation propagation.
+  - P3.3 — Added deterministic DAG scheduler (`application/scheduler.py`): dependency resolution, bounded concurrency via semaphore, individual task timeouts, workflow deadlines, worker task cleanup on cancellation/timeout, and deterministic state transitions.
+  - P3.4 — Integrated DAG execution into LangGraph workflow (`graph/workflow.py`, `domain/planning.py`): explicit dependency injection of `DagScheduler`, DAG executor node, routing from ready plans, private execution state isolation in `_WorkflowState`, terminal `DagExecutionState` extraction into `WorkflowResult`, and strict preservation of the four-field public `AgentState` (`messages`, `user_context`, `active_agent`, `approval_status`).
+  - P3.5.1 — Added scheduler dependency resolution and concurrency boundary tests (`tests/unit/test_scheduler.py`): diamond DAGs with partial, simultaneous, and sequential failure combinations using deterministic `asyncio.Event` synchronization.
+  - P3.5.2 — Added worker cancellation and end-to-end partial failure tests (`tests/unit/test_scheduler.py`, `tests/unit/test_specialist_workflow.py`): worker cancellation isolation with independent branch continuation and LangGraph partial-failure verification.
+  - Verification & Audit — Comprehensive audit verdict: PASS with zero confirmed defects. Full unit test suite: 537 passed in 1.29s; Ruff check and formatting clean across all 64 files.
 - Task 2.1 — Added environment-backed PostgreSQL settings, an async engine/session lifecycle, and an isolated Alembic environment for the Agent schema. The original database-name assumption was `support_ai_db`; it is superseded by the approved separate database `orchestrator_db`. Added configuration, engine/session, and migration-policy tests. At Task 2.1 completion no database adapter or migration revision was included; the following Task 2.2 added those.
 - Task 2.2 — Added the SQLAlchemy Core acceptance tables, the `orchestrator` migration revision, and a PostgreSQL implementation of `AtomicRequestAcceptor` with scoped uniqueness and conflict-safe insertion. Historical verification skipped integration tests before a live test URL was configured. The migration is now applied at `20261126_01`; see the closeout record below for current verification.
 - Task 2.2 review correction — Request acceptance now acquires a PostgreSQL transaction-scoped advisory lock for the trusted `(org_id, user_id, conversation_id)` scope, resolves idempotency before checking active executions, and returns `conversation_busy` for a new request when the conversation is active. The existing global message identity is not a per-conversation chronological sequence; per-conversation ordering is deferred to the Session Memory phase. PostgreSQL concurrency behavior requires the integration suite and is not established by unit tests.
@@ -99,14 +106,14 @@ These are temporary planning labels, not official AGT task IDs. Team ownership/I
 |---|---|---|
 | ORCH-P1 | Request Analyzer and Conversational/Quick/Context/Deep routing | Complete |
 | ORCH-P2 | Deep Planner and plan/DAG validation | Complete |
-| ORCH-P3 | Execution state, scheduler and specialist task interface | Not started |
-| ORCH-P4 | Aggregation, partial failures and reliability | Not started |
+| ORCH-P3 | Execution state, scheduler and specialist task interface | Complete |
+| ORCH-P4 | Aggregation, partial failures and reliability | Pending (Next) |
 
 ## Not yet confirmed / not done
 
 - Live integration with Backend, MCP or RAG.
 - AGT-2.1 adapters and capability registration.
-- Task execution, scheduler and Aggregator implementation (ORCH-P3/P4).
+- Task result aggregator and customer-facing response synthesis (ORCH-P4).
 - Formal team assignment/IDs for ORCH-P1–P4.
 - Analyzer quality evaluation against the approved four-mode classification rules.
 - Final RAG authentication/context propagation details with RAG owner.
@@ -127,7 +134,7 @@ Do not mark work complete unless actually implemented and verified.
 2. Finalize AGT-2.1 implementation design and dependencies.
 3. Implement AGT-2.1 capability contracts/adapters using only defined operations; do not expand it into the complete persistence or memory system.
 4. Establish the approved PostgreSQL checkpointing and durable recovery foundation before AGT-3.1 depends on HITL interruption/resumption.
-5. Continue planning ORCH-P3 and ORCH-P4 as separately approved workstreams; ORCH-P1 and ORCH-P2 are complete, and these proposed workstreams are not mandatory prerequisites for AGT-3.1.
+5. Plan and execute ORCH-P4 (Aggregation and Reliability) as the next planned orchestration milestone; ORCH-P1, ORCH-P2, and ORCH-P3 are complete, and these proposed workstreams are not mandatory prerequisites for AGT-3.1.
 
 ## Update rule
 
