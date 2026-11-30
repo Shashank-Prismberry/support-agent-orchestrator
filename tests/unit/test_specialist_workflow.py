@@ -8,6 +8,8 @@ from support_agent_orchestrator.application.planning import (
     PlanningService,
     PlanValidationError,
 )
+from support_agent_orchestrator.application.scheduler import DagScheduler
+from support_agent_orchestrator.application.specialist_executor import SpecialistTaskDispatcher
 from support_agent_orchestrator.application.specialists import (
     MAX_SPECIALIST_CONTEXT_CHARACTERS,
     MAX_SPECIALIST_CONTEXT_MESSAGE_CHARACTERS,
@@ -16,6 +18,7 @@ from support_agent_orchestrator.application.specialists import (
     build_specialist_nodes,
 )
 from support_agent_orchestrator.application.supervisor import InvalidTrustedContextError
+from support_agent_orchestrator.domain.execution import TaskResult
 from support_agent_orchestrator.domain.input import create_internal_graph_input
 from support_agent_orchestrator.domain.planning import PlannedTask, PlanProposal, ValidatedPlan
 from support_agent_orchestrator.domain.request_analysis import RequestAnalysis
@@ -23,8 +26,12 @@ from support_agent_orchestrator.graph.workflow import (
     AsyncOnlyGraphError,
     build_orchestration_graph,
 )
-from support_agent_orchestrator.ports.agents import GenerationRequest
+from support_agent_orchestrator.ports.agents import AgentResponseGenerator, GenerationRequest
 from support_agent_orchestrator.ports.analysis import RequestAnalysisInput
+from support_agent_orchestrator.ports.execution import (
+    SpecialistTaskExecutor,
+    SpecialistTaskRequest,
+)
 from support_agent_orchestrator.ports.planning import PlanningInput
 from support_agent_orchestrator.ports.routing import RoutingInput
 
@@ -265,6 +272,24 @@ def unused_planning_service() -> PlanningService:
     return PlanningService(FakePlanner())
 
 
+class UnusedTaskExecutor(SpecialistTaskExecutor):
+    async def execute(self, request: SpecialistTaskRequest) -> TaskResult:
+        raise AssertionError("DAG scheduler must not execute tasks for this test")
+
+
+def unused_dag_scheduler() -> DagScheduler:
+    return DagScheduler(UnusedTaskExecutor())
+
+
+def make_test_dag_scheduler() -> DagScheduler:
+    dispatcher = SpecialistTaskDispatcher(
+        triage=Generator("triage task result"),
+        knowledge=Generator("knowledge task result"),
+        billing=Generator("billing task result"),
+    )
+    return DagScheduler(executor=dispatcher)
+
+
 @pytest.mark.asyncio
 async def test_conversational_route_uses_only_current_request_and_skips_support_nodes(
     trusted_context,
@@ -281,6 +306,7 @@ async def test_conversational_route_uses_only_current_request_and_skips_support_
         planning_service=planning_service,
         conversational_generator=conversational_generator,
         specialists=specialists,
+        dag_scheduler=unused_dag_scheduler(),
     )
 
     result = await graph.ainvoke(
@@ -337,6 +363,7 @@ async def test_graph_routes_one_specialist_to_end(
         planning_service=planning_service,
         conversational_generator=Generator("conversation"),
         specialists=specialists,
+        dag_scheduler=unused_dag_scheduler(),
     )
     result = await graph.ainvoke(
         create_internal_graph_input(user_context=trusted_context, messages=[user_message])
@@ -371,6 +398,7 @@ async def test_deep_request_ends_without_supervisor_or_specialist(
         planning_service=planning_service,
         conversational_generator=Generator("conversation"),
         specialists=specialists,
+        dag_scheduler=unused_dag_scheduler(),
     )
 
     result = await graph.ainvoke(
@@ -416,6 +444,7 @@ async def test_deep_ready_returns_validated_plan_only(trusted_context, user_mess
         planning_service=planning_service,
         conversational_generator=Generator("conversation"),
         specialists=specialists,
+        dag_scheduler=make_test_dag_scheduler(),
     )
 
     result = await graph.ainvoke(
@@ -425,12 +454,131 @@ async def test_deep_ready_returns_validated_plan_only(trusted_context, user_mess
     assert result.disposition == "ready"
     assert isinstance(result.plan, ValidatedPlan)
     assert result.plan.tasks[0].task_id == "task-1"
+    assert result.dag_execution is not None
+    assert result.dag_execution.is_terminal is True
+    assert result.dag_execution.plan == result.plan
+    assert result.dag_execution.task_statuses["task-1"] == "succeeded"
+    assert result.dag_execution.task_results["task-1"].summary == "knowledge task result"
     assert result.state["messages"][-1].content == user_message.content
     assert len(result.state["messages"]) == 1
     assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
     assert analyzer.calls == planner.calls == planning_service.calls == 1
     assert router.calls == 0
     assert sum(node._generator.calls for node in specialists.values()) == 0
+
+
+@pytest.mark.asyncio
+async def test_deep_partial_failure_preserves_independent_branches_and_blocks_dependents(
+    trusted_context, user_message
+) -> None:
+    # Valid multi-branch DAG plan:
+    # task-root-1 (knowledge, succeeds) -> task-dep-1 (knowledge, succeeds)
+    # task-root-2 (billing, fails with provider error) -> task-dep-2 (triage, blocked)
+    proposal = PlanProposal(
+        disposition="ready",
+        tasks=(
+            PlannedTask(
+                task_id="task-root-1",
+                specialist="knowledge",
+                objective="Retrieve applicable support policy",
+                expected_outputs=("Policy summary",),
+            ),
+            PlannedTask(
+                task_id="task-root-2",
+                specialist="billing",
+                objective="Fetch account subscription status",
+                expected_outputs=("Subscription data",),
+            ),
+            PlannedTask(
+                task_id="task-dep-1",
+                specialist="knowledge",
+                objective="Analyze policy clauses",
+                expected_outputs=("Detailed analysis",),
+                depends_on=("task-root-1",),
+            ),
+            PlannedTask(
+                task_id="task-dep-2",
+                specialist="triage",
+                objective="Perform billing-dependent triage action",
+                expected_outputs=("Triage verdict",),
+                depends_on=("task-root-2",),
+            ),
+        ),
+    )
+
+    class FailingBillingGenerator(AgentResponseGenerator):
+        async def generate(self, request: GenerationRequest) -> str:
+            raise RuntimeError("Billing provider service unavailable")
+
+    # Real SpecialistTaskDispatcher with failing billing specialist
+    dispatcher = SpecialistTaskDispatcher(
+        triage=Generator("triage task result"),
+        knowledge=Generator("knowledge task result"),
+        billing=FailingBillingGenerator(),
+    )
+    # Real DagScheduler using the real dispatcher
+    dag_scheduler = DagScheduler(executor=dispatcher, max_concurrency=4)
+
+    analyzer = Analyzer("deep")
+    router = Router("triage")
+    specialists = specialist_set()
+    planner = FakePlanner(proposal)
+    planning_service = TrackingPlanningService(planner)
+
+    # Actual OrchestrationGraph built with real scheduler
+    graph = build_orchestration_graph(
+        router,
+        analyzer=analyzer,
+        planning_service=planning_service,
+        conversational_generator=Generator("conversation"),
+        specialists=specialists,
+        dag_scheduler=dag_scheduler,
+    )
+
+    result = await graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+
+    # 1. WorkflowResult disposition remains ready because DAG execution completed to terminal state
+    assert result.disposition == "ready"
+    assert isinstance(result.plan, ValidatedPlan)
+    assert len(result.plan.tasks) == 4
+
+    # 2. Terminal DAG execution state is attached and valid
+    assert result.dag_execution is not None
+    assert result.dag_execution.is_terminal is True
+    assert result.dag_execution.plan == result.plan
+
+    # 3. Failed task and its safe error code are recorded
+    assert result.dag_execution.task_statuses["task-root-2"] == "failed"
+    task_2_res = result.dag_execution.task_results["task-root-2"]
+    assert task_2_res.status == "failed"
+    assert task_2_res.safe_error_code == "PROVIDER_FAILURE"
+    assert task_2_res.summary == "Specialist provider failed to generate response"
+
+    # 4. Successful independent tasks and their results are recorded
+    assert result.dag_execution.task_statuses["task-root-1"] == "succeeded"
+    assert result.dag_execution.task_results["task-root-1"].status == "succeeded"
+    assert result.dag_execution.task_results["task-root-1"].summary == "knowledge task result"
+
+    assert result.dag_execution.task_statuses["task-dep-1"] == "succeeded"
+    assert result.dag_execution.task_results["task-dep-1"].status == "succeeded"
+    assert result.dag_execution.task_results["task-dep-1"].summary == "knowledge task result"
+
+    # 5. Dependent task of failed task is marked blocked with correct direct blocker
+    assert result.dag_execution.task_statuses["task-dep-2"] == "blocked"
+    task_dep_2_res = result.dag_execution.task_results["task-dep-2"]
+    assert task_dep_2_res.status == "blocked"
+    assert task_dep_2_res.blocked_by == ("task-root-2",)
+
+    # 6. Public AgentState contains exactly the 4 allowed fields (no private state leaks)
+    assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
+    assert len(result.state["messages"]) == 1
+    assert result.state["messages"][-1].content == user_message.content
+
+    # 7. Conversational specialist nodes were not called (bypassed for DAG execution)
+    assert sum(node._generator.calls for node in specialists.values()) == 0
+    assert router.calls == 0
 
 
 @pytest.mark.asyncio
@@ -451,6 +599,7 @@ async def test_deep_clarification_returns_question_without_plan_or_execution(
         planning_service=planning_service,
         conversational_generator=Generator("conversation"),
         specialists=specialists,
+        dag_scheduler=unused_dag_scheduler(),
     )
 
     result = await graph.ainvoke(
@@ -481,6 +630,7 @@ async def test_planning_failures_do_not_fall_back_to_supervisor(
         planning_service=planning_service,
         conversational_generator=Generator("conversation"),
         specialists=specialists,
+        dag_scheduler=unused_dag_scheduler(),
     )
 
     with pytest.raises(PlannerProviderError) as error:
@@ -531,6 +681,7 @@ async def test_invalid_planning_output_never_reaches_supervisor(
         planning_service=planning_service,
         conversational_generator=Generator("conversation"),
         specialists=specialists,
+        dag_scheduler=unused_dag_scheduler(),
     )
 
     with pytest.raises(expected_error):
@@ -551,6 +702,7 @@ async def test_async_graph_rejects_plain_input(trusted_context, user_message) ->
         planning_service=unused_planning_service(),
         conversational_generator=Generator("conversation"),
         specialists=specialist_set(),
+        dag_scheduler=unused_dag_scheduler(),
     )
 
     with pytest.raises(TypeError, match="internal graph input"):
@@ -566,6 +718,7 @@ def test_specialist_graph_sync_error_is_application_level(trusted_context, user_
         planning_service=unused_planning_service(),
         conversational_generator=Generator("conversation"),
         specialists=specialist_set(),
+        dag_scheduler=unused_dag_scheduler(),
     )
 
     with pytest.raises(AsyncOnlyGraphError, match="use ainvoke"):
@@ -585,6 +738,7 @@ async def test_graph_maps_invalid_context_to_safe_error(trusted_context, user_me
         planning_service=unused_planning_service(),
         conversational_generator=Generator("conversation"),
         specialists=specialist_set(),
+        dag_scheduler=unused_dag_scheduler(),
     )
     graph_input = create_internal_graph_input(user_context=trusted_context, messages=[user_message])
     object.__setattr__(graph_input, "user_context", None)
@@ -601,6 +755,7 @@ def test_graph_requires_specialist_nodes() -> None:
             analyzer=Analyzer(),
             planning_service=unused_planning_service(),
             conversational_generator=Generator("unused"),
+            dag_scheduler=unused_dag_scheduler(),
         )  # type: ignore[call-arg]
 
 
@@ -613,6 +768,7 @@ def test_graph_rejects_empty_or_incomplete_specialist_mapping(mapping) -> None:
             planning_service=unused_planning_service(),
             conversational_generator=Generator("unused"),
             specialists=mapping,
+            dag_scheduler=unused_dag_scheduler(),
         )
 
 
@@ -624,6 +780,7 @@ def test_graph_rejects_non_specialist_mapping_value() -> None:
             planning_service=unused_planning_service(),
             conversational_generator=Generator("unused"),
             specialists={"triage": object(), "knowledge": object(), "billing": object()},
+            dag_scheduler=unused_dag_scheduler(),
         )
 
 
@@ -641,6 +798,7 @@ def test_graph_rejects_specialist_nodes_under_the_wrong_identity() -> None:
             planning_service=unused_planning_service(),
             conversational_generator=Generator("unused"),
             specialists=specialists,
+            dag_scheduler=unused_dag_scheduler(),
         )
 
 
@@ -651,4 +809,28 @@ def test_graph_requires_explicit_planning_service() -> None:
             analyzer=Analyzer(),
             conversational_generator=Generator("unused"),
             specialists=specialist_set(),
+            dag_scheduler=unused_dag_scheduler(),
         )  # type: ignore[call-arg]
+
+
+def test_graph_requires_explicit_dag_scheduler() -> None:
+    with pytest.raises(TypeError, match="dag_scheduler"):
+        build_orchestration_graph(
+            Router("triage"),
+            analyzer=Analyzer(),
+            planning_service=unused_planning_service(),
+            conversational_generator=Generator("unused"),
+            specialists=specialist_set(),
+        )  # type: ignore[call-arg]
+
+
+def test_graph_rejects_non_dag_scheduler() -> None:
+    with pytest.raises(TypeError, match="dag_scheduler must be a DagScheduler instance"):
+        build_orchestration_graph(
+            Router("triage"),
+            analyzer=Analyzer(),
+            planning_service=unused_planning_service(),
+            conversational_generator=Generator("unused"),
+            specialists=specialist_set(),
+            dag_scheduler=object(),  # type: ignore[arg-type]
+        )

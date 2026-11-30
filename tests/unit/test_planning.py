@@ -1,6 +1,11 @@
 import pytest
 from pydantic import ValidationError
 
+from support_agent_orchestrator.domain.execution import (
+    DagExecutionState,
+    create_initial_execution_state,
+    transition_task,
+)
 from support_agent_orchestrator.domain.input import create_internal_graph_input
 from support_agent_orchestrator.domain.planning import (
     PlannedTask,
@@ -19,6 +24,16 @@ def make_task(*, task_id: str = "task-1", depends_on: tuple[str, ...] = ()) -> P
         expected_outputs=("A concise review",),
         depends_on=depends_on,
     )
+
+
+def make_terminal_execution_state(plan: ValidatedPlan) -> DagExecutionState:
+    state = create_initial_execution_state(plan)
+    for task in plan.tasks:
+        if state.get_status(task.task_id) == "pending":
+            state = transition_task(state, task.task_id, "ready")
+        state = transition_task(state, task.task_id, "running")
+        state = transition_task(state, task.task_id, "succeeded")
+    return state
 
 
 def make_state(trusted_context, user_message):
@@ -233,6 +248,7 @@ def test_plan_proposal_rejects_invalid_disposition_combinations(proposal) -> Non
     "result",
     [
         {"disposition": "ready"},
+        {"disposition": "ready", "plan": ValidatedPlan(tasks=(make_task(),))},
         {
             "disposition": "ready",
             "plan": ValidatedPlan(tasks=(make_task(),)),
@@ -259,8 +275,14 @@ def test_workflow_result_rejects_invalid_disposition_combinations(
 def test_workflow_result_accepts_each_consistent_disposition(trusted_context, user_message) -> None:
     state = make_state(trusted_context, user_message)
     plan = ValidatedPlan(tasks=(make_task(),))
+    dag_execution = make_terminal_execution_state(plan)
 
-    ready = WorkflowResult(state=state, disposition="ready", plan=plan)
+    ready = WorkflowResult(
+        state=state,
+        disposition="ready",
+        plan=plan,
+        dag_execution=dag_execution,
+    )
     clarification = WorkflowResult(
         state=state,
         disposition="clarification_required",
@@ -269,8 +291,88 @@ def test_workflow_result_accepts_each_consistent_disposition(trusted_context, us
     unsupported = WorkflowResult(state=state, disposition="unsupported")
 
     assert ready.plan == plan
+    assert ready.dag_execution == dag_execution
     assert clarification.clarification_question == "Which ticket should I review?"
     assert unsupported.plan is None
+
+
+def test_workflow_result_ready_requires_dag_execution(trusted_context, user_message) -> None:
+    state = make_state(trusted_context, user_message)
+    plan = ValidatedPlan(tasks=(make_task(),))
+
+    with pytest.raises(
+        ValidationError, match="A ready workflow result requires a dag_execution state"
+    ):
+        WorkflowResult(state=state, disposition="ready", plan=plan, dag_execution=None)
+
+
+def test_workflow_result_ready_rejects_non_dag_execution_instance(
+    trusted_context, user_message
+) -> None:
+    state = make_state(trusted_context, user_message)
+    plan = ValidatedPlan(tasks=(make_task(),))
+
+    with pytest.raises(ValidationError, match="dag_execution must be a DagExecutionState instance"):
+        WorkflowResult(state=state, disposition="ready", plan=plan, dag_execution="not-a-state")
+
+
+def test_workflow_result_ready_rejects_mismatched_plan(trusted_context, user_message) -> None:
+    state = make_state(trusted_context, user_message)
+    plan1 = ValidatedPlan(tasks=(make_task(task_id="task-1"),))
+    plan2 = ValidatedPlan(tasks=(make_task(task_id="task-2"),))
+    dag_execution_for_plan2 = make_terminal_execution_state(plan2)
+
+    with pytest.raises(
+        ValidationError, match="DagExecutionState plan must match WorkflowResult plan"
+    ):
+        WorkflowResult(
+            state=state,
+            disposition="ready",
+            plan=plan1,
+            dag_execution=dag_execution_for_plan2,
+        )
+
+
+def test_workflow_result_ready_rejects_non_terminal_dag_execution(
+    trusted_context, user_message
+) -> None:
+    state = make_state(trusted_context, user_message)
+    plan = ValidatedPlan(tasks=(make_task(),))
+    non_terminal_state = create_initial_execution_state(plan)
+
+    with pytest.raises(
+        ValidationError, match="WorkflowResult requires a terminal DagExecutionState"
+    ):
+        WorkflowResult(
+            state=state,
+            disposition="ready",
+            plan=plan,
+            dag_execution=non_terminal_state,
+        )
+
+
+@pytest.mark.parametrize(
+    "disposition",
+    ["conversational", "quick", "context", "clarification_required", "unsupported"],
+)
+def test_workflow_result_rejects_dag_execution_for_non_ready_dispositions(
+    trusted_context, user_message, disposition
+) -> None:
+    state = make_state(trusted_context, user_message)
+    plan = ValidatedPlan(tasks=(make_task(),))
+    dag_execution = make_terminal_execution_state(plan)
+
+    extra_kwargs = {}
+    if disposition == "clarification_required":
+        extra_kwargs["clarification_question"] = "Question?"
+
+    with pytest.raises(ValidationError, match="cannot contain execution data"):
+        WorkflowResult(
+            state=state,
+            disposition=disposition,
+            dag_execution=dag_execution,
+            **extra_kwargs,
+        )
 
 
 @pytest.mark.parametrize("disposition", ["conversational", "quick", "context"])

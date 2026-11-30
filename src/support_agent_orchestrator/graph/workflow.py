@@ -13,11 +13,13 @@ from support_agent_orchestrator.application.request_analysis import (
     AnalyzedRequest,
     RequestAnalysisService,
 )
+from support_agent_orchestrator.application.scheduler import DagScheduler
 from support_agent_orchestrator.application.specialists import SpecialistNode
 from support_agent_orchestrator.application.supervisor import (
     InvalidTrustedContextError,
     Supervisor,
 )
+from support_agent_orchestrator.domain.execution import DagExecutionState
 from support_agent_orchestrator.domain.input import (
     InternalGraphInput,
     InvalidInternalGraphInputError,
@@ -31,10 +33,11 @@ from support_agent_orchestrator.ports.routing import SupervisorRouter
 
 
 class _WorkflowState(AgentState):
-    """Private graph state for prepared analysis and one planning outcome."""
+    """Private graph state for prepared analysis, planning, and DAG execution."""
 
     analyzed_request: AnalyzedRequest | None
     planning_result: PlanningResult | None
+    dag_execution_state: DagExecutionState | None
 
 
 class AsyncOnlyGraphError(RuntimeError):
@@ -65,6 +68,7 @@ class OrchestrationGraph:
                 disposition=planning_result.disposition,
                 plan=planning_result.plan,
                 clarification_question=planning_result.clarification_question,
+                dag_execution=result.get("dag_execution_state"),
             )
 
         analyzed_request = result.get("analyzed_request")
@@ -72,7 +76,11 @@ class OrchestrationGraph:
             raise ValueError("Workflow did not produce a validated request analysis")
         if analyzed_request.analysis.mode == "deep":
             raise ValueError("Deep request did not produce a planning result")
-        return WorkflowResult(state=public_state, disposition=analyzed_request.analysis.mode)
+        return WorkflowResult(
+            state=public_state,
+            disposition=analyzed_request.analysis.mode,
+            dag_execution=result.get("dag_execution_state"),
+        )
 
     @staticmethod
     def _prepare_state(graph_input: InternalGraphInput) -> _WorkflowState:
@@ -84,7 +92,12 @@ class OrchestrationGraph:
             raise InvalidTrustedContextError(
                 "A validated trusted user context is required"
             ) from None
-        return {**state, "analyzed_request": None, "planning_result": None}
+        return {
+            **state,
+            "analyzed_request": None,
+            "planning_result": None,
+            "dag_execution_state": None,
+        }
 
 
 def build_orchestration_graph(
@@ -94,14 +107,21 @@ def build_orchestration_graph(
     planning_service: PlanningService,
     conversational_generator: AgentResponseGenerator,
     specialists: Mapping[str, SpecialistNode],
+    dag_scheduler: DagScheduler,
 ) -> OrchestrationGraph:
     """Build the Analyzer-first graph with all response paths explicitly injected."""
+
+    if not isinstance(dag_scheduler, DagScheduler):
+        raise TypeError(
+            f"dag_scheduler must be a DagScheduler instance, got {type(dag_scheduler).__name__}"
+        )
 
     graph = StateGraph(_WorkflowState)
     analysis_service = RequestAnalysisService(analyzer)
     supervisor = Supervisor(router)
     graph.add_node("request_analyzer", _request_analyzer_node(analysis_service))
     graph.add_node("planner", _planning_node(planning_service))
+    graph.add_node("dag_executor", _dag_executor_node(dag_scheduler))
     graph.add_node(
         "conversational_response",
         _conversational_response_node(conversational_generator),
@@ -133,10 +153,18 @@ def build_orchestration_graph(
         _active_agent_route_async,
         {"triage": "triage", "knowledge": "knowledge", "billing": "billing"},
     )
+    graph.add_conditional_edges(
+        "planner",
+        _planner_route,
+        {
+            "dag_executor": "dag_executor",
+            "end": END,
+        },
+    )
     graph.add_edge("triage", END)
     graph.add_edge("knowledge", END)
     graph.add_edge("billing", END)
-    graph.add_edge("planner", END)
+    graph.add_edge("dag_executor", END)
     graph.add_edge("conversational_response", END)
     return OrchestrationGraph(graph.compile())
 
@@ -211,6 +239,44 @@ def _planning_node(service: PlanningService) -> Callable[[_WorkflowState], objec
         return updates
 
     return plan
+
+
+def _dag_executor_node(
+    scheduler: DagScheduler,
+) -> Callable[[_WorkflowState], object]:
+    if not isinstance(scheduler, DagScheduler):
+        raise TypeError(
+            f"_dag_executor_node requires a DagScheduler, got {type(scheduler).__name__}"
+        )
+
+    async def execute(state: _WorkflowState) -> dict[str, DagExecutionState]:
+        planning_result = state.get("planning_result")
+        if not isinstance(planning_result, PlanningResult):
+            raise ValueError("A valid planning result is required for DAG execution")
+        if planning_result.disposition != "ready" or planning_result.plan is None:
+            raise ValueError(
+                "A ready planning result with a validated plan is required for DAG execution"
+            )
+
+        user_context = state.get("user_context")
+        dag_execution_state = await scheduler.execute_dag(
+            planning_result.plan,
+            user_context=user_context,
+        )
+        return {"dag_execution_state": dag_execution_state}
+
+    return execute
+
+
+def _planner_route(state: _WorkflowState) -> Literal["dag_executor", "end"]:
+    planning_result = state.get("planning_result")
+    if not isinstance(planning_result, PlanningResult):
+        raise ValueError("Planning node did not produce a valid planning result")
+    if planning_result.disposition == "ready":
+        return "dag_executor"
+    if planning_result.disposition in ("clarification_required", "unsupported"):
+        return "end"
+    raise ValueError(f"Unknown planning disposition: {planning_result.disposition}")
 
 
 def _active_agent_route(state: AgentState) -> ActiveAgent:

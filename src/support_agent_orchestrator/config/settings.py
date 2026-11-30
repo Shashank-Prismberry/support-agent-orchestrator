@@ -22,6 +22,9 @@ class Settings(BaseSettings):
     model_config = SETTINGS_CONFIG
 
     database_url: SecretStr
+    max_concurrency: int = Field(default=3, ge=1, le=10)
+    task_timeout_seconds: float = Field(default=30.0, gt=0.0)
+    workflow_deadline_seconds: float = Field(default=120.0, gt=0.0)
 
     @field_validator("database_url")
     @classmethod
