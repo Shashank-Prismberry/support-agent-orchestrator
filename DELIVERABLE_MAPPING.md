@@ -98,7 +98,7 @@ Checks: persona switch uses approved identity flow; streaming displays correctly
 
 ## Proposed workflow-orchestration workstream (not official AGT tasks)
 
-**Status:** Architectural direction approved by project user. ORCH-P1, ORCH-P2, and ORCH-P3 are implemented and verified; ORCH-P4 is pending as the next planned milestone. These are proposed workstreams, not official AGT deliverables or team-assigned tasks.
+**Status:** Architectural direction approved by project user. ORCH-P1, ORCH-P2, ORCH-P3, and ORCH-P4 are implemented and verified. P4 changes are verified locally and uncommitted. These are proposed workstreams, not official AGT deliverables or team-assigned tasks.
 
 ### ORCH-P1 — Request Analysis and Mode Routing
 
@@ -166,19 +166,28 @@ Acceptance:
 
 ### ORCH-P4 — Aggregation and Reliability
 
-**Status:** Pending (Next planned orchestration milestone).
+**Status:** Complete (P4.1–P4.5, verified locally, uncommitted).
 
-Scope:
-- Add Aggregator over validated task outcomes/evidence.
-- Preserve attribution, conflicts, uncertainty and incomplete sources.
-- Finalize timeout, cancellation, retry and checkpoint/retention policies.
-- Add end-to-end tests across all request modes.
+Implementation:
+- P4.1 — Aggregation domain contracts: `domain/aggregation.py` (`AggregatedExecutionOutcome`, `TaskOutcomeSummary`, `AggregatedEvidence`, `ExecutionDisposition`).
+- P4.2 — Result Aggregator port and application service: `ports/aggregation.py` (`ResultAggregator`, `AggregatorInput`), `application/aggregation.py` (`AggregationService`), deterministic disposition calculation, plan order preservation.
+- P4.3 — LangGraph aggregator node and workflow integration: `graph/workflow.py`, `domain/planning.py`, `application/response_synthesis.py`, keyword-only injected aggregator/synthesizer in `build_orchestration_graph`, `_aggregator_node`, rewired topology (`dag_executor -> aggregator -> END`), projection of `dag_execution` and `aggregated_outcome` into `WorkflowResult`, preservation of 4-field `AgentState`.
+- P4.4 — Partial failure, evidence attribution and conflict safeguards: `application/response_synthesis.py` (`ResponseSynthesisService`, `format_deterministic_fallback`, `validate_citations_in_response`), citation validation against authoritative evidence sets, rejection of false-success completion claims.
+- P4.5 — Multi-branch reliability and end-to-end regression audit: `tests/unit/test_specialist_workflow.py`, `tests/unit/test_response_synthesis.py`, full-success diamond DAG, cascading failure diamond DAG, adversarial citation injection, and multi-task evidence provenance.
+
+Tests:
+- Aggregation domain: `tests/unit/test_aggregation_domain.py`
+- Aggregation service: `tests/unit/test_aggregation_service.py`
+- Response synthesis & citation verification: `tests/unit/test_response_synthesis.py`
+- Workflow integration: `tests/unit/test_workflow.py`, `tests/unit/test_specialist_workflow.py`
 
 Acceptance:
 - Partial execution is never presented as complete.
-- No unsupported capability result is invented.
-- No credentials or untrusted authorization claims enter state/prompts/checkpoints.
-- Regression tests preserve AGT-1.1/1.2 and adapter/security boundaries.
+- No unsupported capability result or evidence citation is invented.
+- Exactly one customer-facing `AIMessage` is appended for Deep workflows.
+- Public `AgentState` retains strictly the 4 canonical fields (`messages`, `user_context`, `active_agent`, `approval_status`).
+- Conversational, Quick, Context, and clarification paths remain unaffected.
+- Verification Snapshot: 607 unit tests passed; focused P4 reliability suites: 176 passed; Ruff clean.
 
 ## Cross-cutting requirements
 

@@ -7,11 +7,16 @@ from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
+from support_agent_orchestrator.application.aggregation import AggregationService
 from support_agent_orchestrator.application.conversational import generate_conversational_response
 from support_agent_orchestrator.application.planning import PlanningResult, PlanningService
 from support_agent_orchestrator.application.request_analysis import (
     AnalyzedRequest,
     RequestAnalysisService,
+)
+from support_agent_orchestrator.application.response_synthesis import (
+    ResponseSynthesisService,
+    ResponseSynthesizer,
 )
 from support_agent_orchestrator.application.scheduler import DagScheduler
 from support_agent_orchestrator.application.specialists import SpecialistNode
@@ -19,6 +24,7 @@ from support_agent_orchestrator.application.supervisor import (
     InvalidTrustedContextError,
     Supervisor,
 )
+from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
 from support_agent_orchestrator.domain.execution import DagExecutionState
 from support_agent_orchestrator.domain.input import (
     InternalGraphInput,
@@ -27,17 +33,19 @@ from support_agent_orchestrator.domain.input import (
 from support_agent_orchestrator.domain.planning import WorkflowResult
 from support_agent_orchestrator.domain.state import ActiveAgent, AgentState
 from support_agent_orchestrator.ports.agents import AgentResponseGenerator
+from support_agent_orchestrator.ports.aggregation import AggregatorInput, ResultAggregator
 from support_agent_orchestrator.ports.analysis import RequestAnalyzer
 from support_agent_orchestrator.ports.planning import PlanningInput
 from support_agent_orchestrator.ports.routing import SupervisorRouter
 
 
 class _WorkflowState(AgentState):
-    """Private graph state for prepared analysis, planning, and DAG execution."""
+    """Private graph state for prepared analysis, planning, DAG execution, and aggregation."""
 
     analyzed_request: AnalyzedRequest | None
     planning_result: PlanningResult | None
     dag_execution_state: DagExecutionState | None
+    aggregated_outcome: AggregatedExecutionOutcome | None
 
 
 class AsyncOnlyGraphError(RuntimeError):
@@ -69,6 +77,7 @@ class OrchestrationGraph:
                 plan=planning_result.plan,
                 clarification_question=planning_result.clarification_question,
                 dag_execution=result.get("dag_execution_state"),
+                aggregated_outcome=result.get("aggregated_outcome"),
             )
 
         analyzed_request = result.get("analyzed_request")
@@ -80,6 +89,7 @@ class OrchestrationGraph:
             state=public_state,
             disposition=analyzed_request.analysis.mode,
             dag_execution=result.get("dag_execution_state"),
+            aggregated_outcome=result.get("aggregated_outcome"),
         )
 
     @staticmethod
@@ -97,6 +107,7 @@ class OrchestrationGraph:
             "analyzed_request": None,
             "planning_result": None,
             "dag_execution_state": None,
+            "aggregated_outcome": None,
         }
 
 
@@ -108,6 +119,8 @@ def build_orchestration_graph(
     conversational_generator: AgentResponseGenerator,
     specialists: Mapping[str, SpecialistNode],
     dag_scheduler: DagScheduler,
+    result_aggregator: ResultAggregator | None = None,
+    response_synthesizer: ResponseSynthesizer | None = None,
 ) -> OrchestrationGraph:
     """Build the Analyzer-first graph with all response paths explicitly injected."""
 
@@ -116,12 +129,24 @@ def build_orchestration_graph(
             f"dag_scheduler must be a DagScheduler instance, got {type(dag_scheduler).__name__}"
         )
 
+    if result_aggregator is not None and not isinstance(result_aggregator, ResultAggregator):
+        raise TypeError(
+            f"result_aggregator must be a ResultAggregator instance, "
+            f"got {type(result_aggregator).__name__}"
+        )
+
+    aggregator = result_aggregator if result_aggregator is not None else AggregationService()
+    synthesizer = (
+        response_synthesizer if response_synthesizer is not None else ResponseSynthesisService()
+    )
+
     graph = StateGraph(_WorkflowState)
     analysis_service = RequestAnalysisService(analyzer)
     supervisor = Supervisor(router)
     graph.add_node("request_analyzer", _request_analyzer_node(analysis_service))
     graph.add_node("planner", _planning_node(planning_service))
     graph.add_node("dag_executor", _dag_executor_node(dag_scheduler))
+    graph.add_node("aggregator", _aggregator_node(aggregator, synthesizer))
     graph.add_node(
         "conversational_response",
         _conversational_response_node(conversational_generator),
@@ -164,7 +189,8 @@ def build_orchestration_graph(
     graph.add_edge("triage", END)
     graph.add_edge("knowledge", END)
     graph.add_edge("billing", END)
-    graph.add_edge("dag_executor", END)
+    graph.add_edge("dag_executor", "aggregator")
+    graph.add_edge("aggregator", END)
     graph.add_edge("conversational_response", END)
     return OrchestrationGraph(graph.compile())
 
@@ -266,6 +292,35 @@ def _dag_executor_node(
         return {"dag_execution_state": dag_execution_state}
 
     return execute
+
+
+def _aggregator_node(
+    aggregator: ResultAggregator,
+    synthesizer: ResponseSynthesizer,
+) -> Callable[[_WorkflowState], object]:
+    async def aggregate(state: _WorkflowState) -> dict[str, object]:
+        planning_result = state.get("planning_result")
+        dag_execution_state = state.get("dag_execution_state")
+
+        if not isinstance(planning_result, PlanningResult) or planning_result.plan is None:
+            raise ValueError("A valid planning result with a plan is required for aggregation")
+        if not isinstance(dag_execution_state, DagExecutionState):
+            raise ValueError("A valid DAG execution state is required for aggregation")
+
+        agg_input = AggregatorInput(
+            plan=planning_result.plan,
+            execution_state=dag_execution_state,
+            user_context=state.get("user_context"),
+        )
+        aggregated_outcome = await aggregator.aggregate(agg_input)
+        response_text = await synthesizer.synthesize(aggregated_outcome)
+
+        return {
+            "aggregated_outcome": aggregated_outcome,
+            "messages": [AIMessage(content=response_text)],
+        }
+
+    return aggregate
 
 
 def _planner_route(state: _WorkflowState) -> Literal["dag_executor", "end"]:

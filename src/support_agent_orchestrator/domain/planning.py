@@ -16,11 +16,14 @@ from pydantic import (
 from support_agent_orchestrator.domain.state import AgentState
 
 if TYPE_CHECKING:
+    from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
     from support_agent_orchestrator.domain.execution import DagExecutionState
 
     _DagExecutionField = DagExecutionState | None
+    _AggregatedOutcomeField = AggregatedExecutionOutcome | None
 else:
     _DagExecutionField = object | None
+    _AggregatedOutcomeField = object | None
 
 PlanningDisposition = Literal["ready", "clarification_required", "unsupported"]
 WorkflowDisposition = Literal[
@@ -124,6 +127,7 @@ class WorkflowResult(_PlanningModel):
     plan: ValidatedPlan | None = None
     clarification_question: ClarificationQuestion | None = None
     dag_execution: _DagExecutionField = None
+    aggregated_outcome: _AggregatedOutcomeField = None
 
     @field_validator("dag_execution")
     @classmethod
@@ -138,6 +142,19 @@ class WorkflowResult(_PlanningModel):
                 )
         return value
 
+    @field_validator("aggregated_outcome")
+    @classmethod
+    def _validate_aggregated_outcome_type(cls, value: object) -> object:
+        if value is not None:
+            from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
+
+            if not isinstance(value, AggregatedExecutionOutcome):
+                raise ValueError(
+                    f"aggregated_outcome must be an AggregatedExecutionOutcome instance, "
+                    f"got {type(value).__name__}"
+                )
+        return value
+
     @model_validator(mode="after")
     def validate_disposition_fields(self) -> "WorkflowResult":
         if self.disposition in {"conversational", "quick", "context"}:
@@ -145,6 +162,8 @@ class WorkflowResult(_PlanningModel):
                 raise ValueError("A conversational/support result cannot contain planning data")
             if self.dag_execution is not None:
                 raise ValueError("A conversational/support result cannot contain execution data")
+            if self.aggregated_outcome is not None:
+                raise ValueError("A conversational/support result cannot contain aggregation data")
         elif self.disposition == "ready":
             if self.plan is None:
                 raise ValueError("A ready workflow result requires a plan")
@@ -170,6 +189,8 @@ class WorkflowResult(_PlanningModel):
                 raise ValueError("A clarification workflow result requires a question")
             if self.dag_execution is not None:
                 raise ValueError("A clarification workflow result cannot contain execution data")
+            if self.aggregated_outcome is not None:
+                raise ValueError("A clarification workflow result cannot contain aggregation data")
         elif self.disposition == "unsupported":
             if self.plan is not None:
                 raise ValueError("An unsupported workflow result cannot contain a plan")
@@ -177,6 +198,8 @@ class WorkflowResult(_PlanningModel):
                 raise ValueError("An unsupported workflow result cannot contain a question")
             if self.dag_execution is not None:
                 raise ValueError("An unsupported workflow result cannot contain execution data")
+            if self.aggregated_outcome is not None:
+                raise ValueError("An unsupported workflow result cannot contain aggregation data")
         return self
 
 
