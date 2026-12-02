@@ -16,6 +16,20 @@ Use this as reusable project context for Copilot sessions. For ChatGPT Codex, ro
 
 Build an independent Python 3.12 Agent Orchestrator service for a multi-tenant B2B customer-support application. Stack: LangGraph, FastAPI, PostgreSQL, Docker Compose, uv, Pydantic Settings, Ruff and pytest.
 
+## Current implementation state (verified 2026-12-02)
+
+Do not assume the intended stack equals what is installed. `pyproject.toml` currently declares
+LangGraph, `langchain-core`, `langchain[mcp]`, `langchain-groq`, Pydantic/Pydantic Settings,
+SQLAlchemy async + `asyncpg`, Alembic and `python-dotenv`; **FastAPI and `httpx` are not yet
+dependencies**, so there is no HTTP API, no SSE endpoint and no worker entry point.
+
+Implemented: four-mode Analyzer-first workflow, Deep DAG execution with aggregation and response
+synthesis, one shared Groq `BaseChatModel` with six structured-output adapters, the production
+FastMCP stdio client with request-scoped JWT forwarding, the framework-independent authenticated
+ingress service, PostgreSQL atomic request acceptance, and architecture-boundary tests.
+Not implemented: HTTP transport, worker/job dispatch, LangGraph checkpointing, the external RAG
+adapter, and the three-tier memory stores. See `PROGRESS.md` and `docs/PROJECT_HANDOFF.md`.
+
 ## Architecture
 
 - Frontend → Backend → Agent Orchestrator; Backend proxies HTTP/SSE.

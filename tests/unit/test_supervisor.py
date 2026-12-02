@@ -1,3 +1,4 @@
+import asyncio
 import traceback
 
 import pytest
@@ -18,39 +19,46 @@ class DeterministicRouter:
         self.destination = destination
         self.received_input: RoutingInput | None = None
 
-    def route(self, routing_input: RoutingInput) -> object:
+    async def route(self, routing_input: RoutingInput) -> object:
         self.received_input = routing_input
         return self.destination
 
 
 class FailingRouter:
-    def route(self, routing_input: RoutingInput) -> object:
+    async def route(self, routing_input: RoutingInput) -> object:
         raise ConnectionError("provider credentials were rejected")
 
 
 @pytest.mark.parametrize("destination", ["triage", "knowledge", "billing"])
-def test_supervisor_routes_supported_destinations(
+@pytest.mark.asyncio
+async def test_supervisor_routes_supported_destinations(
     trusted_context, user_message, destination
 ) -> None:
     state = create_internal_graph_input(
         user_context=trusted_context, messages=[user_message]
     ).to_state()
 
-    assert Supervisor(DeterministicRouter(destination))(state) == {"active_agent": destination}
+    assert await Supervisor(DeterministicRouter(destination)).aroute(state) == {
+        "active_agent": destination
+    }
 
 
 @pytest.mark.parametrize("destination", ["unknown", "", None, [], {}, "triage, billing"])
-def test_supervisor_defaults_invalid_or_ambiguous_destinations_to_triage(
+@pytest.mark.asyncio
+async def test_supervisor_defaults_invalid_or_ambiguous_destinations_to_triage(
     trusted_context, user_message, destination
 ) -> None:
     state = create_internal_graph_input(
         user_context=trusted_context, messages=[user_message]
     ).to_state()
 
-    assert Supervisor(DeterministicRouter(destination))(state) == {"active_agent": "triage"}
+    assert await Supervisor(DeterministicRouter(destination)).aroute(state) == {
+        "active_agent": "triage"
+    }
 
 
-def test_supervisor_rejects_missing_or_unvalidated_context(user_message) -> None:
+@pytest.mark.asyncio
+async def test_supervisor_rejects_missing_or_unvalidated_context(user_message) -> None:
     state = {
         "messages": [user_message],
         "active_agent": None,
@@ -58,10 +66,11 @@ def test_supervisor_rejects_missing_or_unvalidated_context(user_message) -> None
     }
 
     with pytest.raises(InvalidTrustedContextError):
-        Supervisor(DeterministicRouter("triage"))(state)  # type: ignore[arg-type]
+        await Supervisor(DeterministicRouter("triage")).aroute(state)  # type: ignore[arg-type]
 
 
-def test_supervisor_does_not_retain_provider_exception_details(
+@pytest.mark.asyncio
+async def test_supervisor_does_not_retain_provider_exception_details(
     trusted_context, user_message
 ) -> None:
     state = create_internal_graph_input(
@@ -69,7 +78,7 @@ def test_supervisor_does_not_retain_provider_exception_details(
     ).to_state()
 
     with pytest.raises(SupervisorRoutingError, match="routing provider failed") as error:
-        Supervisor(FailingRouter())(state)
+        await Supervisor(FailingRouter()).aroute(state)
 
     rendered_traceback = "".join(traceback.format_exception(error.value))
     assert error.value.__cause__ is None
@@ -78,7 +87,10 @@ def test_supervisor_does_not_retain_provider_exception_details(
     assert "provider credentials were rejected" not in rendered_traceback
 
 
-def test_router_receives_only_sanitized_text_without_authorization_claims(trusted_context) -> None:
+@pytest.mark.asyncio
+async def test_router_receives_only_sanitized_text_without_authorization_claims(
+    trusted_context,
+) -> None:
     router = DeterministicRouter("knowledge")
     graph_input = create_internal_graph_input(
         user_context=trusted_context,
@@ -90,7 +102,7 @@ def test_router_receives_only_sanitized_text_without_authorization_claims(truste
         ],
     )
 
-    update = Supervisor(router)(graph_input.to_state())
+    update = await Supervisor(router).aroute(graph_input.to_state())
 
     assert update == {"active_agent": "knowledge"}
     assert router.received_input is not None
@@ -99,15 +111,67 @@ def test_router_receives_only_sanitized_text_without_authorization_claims(truste
     assert "*" not in repr(router.received_input)
 
 
-def test_supervisor_redacts_credentials_before_provider_input(trusted_context) -> None:
+@pytest.mark.asyncio
+async def test_supervisor_redacts_credentials_before_provider_input(trusted_context) -> None:
     router = DeterministicRouter("triage")
     state = create_initial_state(
         user_context=trusted_context,
         messages=[HumanMessage(content="Bearer sensitive-token")],
     )
 
-    Supervisor(router)(state)
+    await Supervisor(router).aroute(state)
 
     assert router.received_input is not None
     assert "sensitive-token" not in router.received_input.messages[0].content
     assert "REDACTED_CREDENTIAL" in router.received_input.messages[0].content
+
+
+@pytest.mark.asyncio
+async def test_supervisor_concurrent_routes_keep_inputs_and_outputs_isolated(
+    trusted_context,
+    user_message,
+) -> None:
+    class ConcurrentRouter:
+        async def route(self, routing_input: RoutingInput) -> object:
+            text = routing_input.messages[0].content
+            await asyncio.sleep(0)
+            return "billing" if "invoice" in text else "triage"
+
+    first = create_initial_state(
+        user_context=trusted_context,
+        messages=[HumanMessage(content="Check invoice status")],
+    )
+    second = create_initial_state(
+        user_context=trusted_context,
+        messages=[HumanMessage(content="Check ticket status")],
+    )
+
+    first_result, second_result = await asyncio.gather(
+        Supervisor(ConcurrentRouter()).aroute(first),
+        Supervisor(ConcurrentRouter()).aroute(second),
+    )
+
+    assert first_result == {"active_agent": "billing"}
+    assert second_result == {"active_agent": "triage"}
+
+
+@pytest.mark.asyncio
+async def test_supervisor_cancellation_propagates_without_result(
+    trusted_context,
+    user_message,
+) -> None:
+    class CancellingRouter:
+        async def route(self, routing_input: RoutingInput) -> object:
+            await asyncio.sleep(60)
+            return "triage"
+
+    state = create_initial_state(
+        user_context=trusted_context,
+        messages=[user_message],
+    )
+    task = asyncio.create_task(Supervisor(CancellingRouter()).aroute(state))
+    await asyncio.sleep(0)
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task

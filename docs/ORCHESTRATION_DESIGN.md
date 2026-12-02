@@ -3,7 +3,9 @@
 **Status:** Approved architectural direction; illustrative contracts below require implementation-level review.
 **Authority:** This document is subordinate to `docs/CONTRACTS.md` and `IMPLEMENTATION_PLAN.md`.
 
-**Implementation status:** Proposed ORCH-P1, ORCH-P2, ORCH-P3, and ORCH-P4 are complete. Current Deep handling executes validated plans via `DagScheduler`, aggregates terminal outcomes via `AggregationService`, and synthesizes a customer-facing response via `ResponseSynthesisService` producing a terminal `DagExecutionState` and `AggregatedExecutionOutcome` in `WorkflowResult`. P4 implementation is verified locally and uncommitted. AGT-2.1 external MCP/RAG adapter integration remains not started.
+**Implementation status:** ORCH-P1 through ORCH-P4 are implemented, verified and merged. Current Deep handling executes validated plans via `DagScheduler`, aggregates terminal outcomes via `AggregationService`, and synthesizes a customer-facing response via `ResponseSynthesisService` producing a terminal `DagExecutionState` and `AggregatedExecutionOutcome` in `WorkflowResult`.
+
+Production LLM, MCP and ingress integration landed afterwards: `graph/production.py` builds one shared Groq `BaseChatModel` and six LangChain structured-output adapters; `infrastructure/adapters/mcp_client.py` implements the FastMCP stdio client with request-scoped JWT forwarding, discovery, allowlists and error translation; `application/ingress.py` implements the in-process authenticated request lifecycle. The canonical tool contract is production-owned in `domain/tool_contract.py`. The external **RAG** adapter is still not implemented, and no HTTP API/worker entry point exists, so AGT-2.1 remains incomplete. Design text below is unchanged; concrete adapter details are documented in `docs/PROJECT_HANDOFF.md`.
 
 ## 1. Purpose
 
@@ -104,6 +106,7 @@ class PlannedTask(BaseModel):
     expected_outputs: tuple[str, ...]
     depends_on: tuple[str, ...] = ()
 
+
 class TaskResult(BaseModel):
     task_id: str
     status: Literal["succeeded", "failed", "incomplete", "blocked"]
@@ -162,7 +165,7 @@ Conversation state, workflow execution state, PostgreSQL checkpoints and long-te
 
 PostgreSQL-backed LangGraph checkpointing and durable job recovery are required before AGT-3.1 relies on HITL interruption and resumption. They are foundational persistence work, not a requirement to implement the complete memory system during AGT-2.1. Exact checkpoint contents, sensitive-data boundaries, retention/deletion/access/audit policy, and worker lease/claim/restart-recovery semantics remain unresolved.
 
-## 8. Capability ports and registry
+## 8. Capability ports and specialist allowlists
 
 RAG is a separate external service, not an MCP tool. The provider-independent `KnowledgeRetriever` port and typed result contract follow the shared `retrieve_kb(query, limit=5)` contract. The application retrieval boundary builds the narrow `org_id` and `authorized_kb_tiers` scope from validated runtime context and passes it separately from the query. The RAG authority remains responsible for enforcing those filters. The external adapter, endpoint and authentication details are not implemented or inferred.
 
@@ -173,16 +176,15 @@ Illustrative provider-independent interfaces:
 ```python
 class Capability(Protocol):
     name: str
+
     async def invoke(self, request: CapabilityRequest) -> CapabilityResult: ...
 
-class CapabilityRegistry(Protocol):
-    def resolve(self, name: str) -> Capability: ...
 
 class SpecialistExecutor(Protocol):
     async def execute(self, request: SpecialistTaskRequest) -> SpecialistTaskResult: ...
 ```
 
-These are conceptual contracts, not a requirement to create one abstraction per class. Keep the actual interface surface minimal.
+These are conceptual contracts, not a requirement to create one abstraction per class. Keep the actual interface surface minimal. The architecture explicitly excludes a generic `CapabilityRegistry`; MCP tool exposure is controlled by explicit application-owned specialist allowlists, and MCP discovery provides metadata only without granting permission to expose or invoke tools.
 
 Adapters own:
 - MCP session/transport and tool discovery.
@@ -192,9 +194,16 @@ Adapters own:
 - Shared error-envelope mapping.
 - Connection lifecycle and timeouts.
 
-The scheduler and planner must not import MCP SDK types. Register capabilities explicitly at application startup. MCP discovery does not imply permission to expose a tool to a model.
+The implemented MCP adapter and the application-owned contract it consumes are:
+`infrastructure/adapters/mcp_client.py` (`ProductionMCPClient`), `ports/mcp.py`
+(`MCPClientError` hierarchy and the `MCPToolClient` protocol) and
+`domain/tool_contract.py` (`CANONICAL_TOOL_DEFINITIONS`). The application layer
+never imports the adapter; it validates against the domain contract and catches the
+port error type. `test_architecture_boundaries.py` enforces this direction.
 
-Trusted identity/context and credentials are supplied separately as internal runtime context where required; they are not serialized into task state or prompts. Planner output cannot alter the registry or caller context.
+The scheduler and planner must not import MCP SDK types. Tool exposure is governed by explicit application-owned specialist allowlists; MCP discovery provides metadata only and does not grant permission to expose or invoke a tool. The architecture excludes a generic Capability Registry.
+
+Trusted identity/context and credentials are supplied separately as internal runtime context where required; they are not serialized into task state or prompts. Planner output cannot modify tool permissions, allowlists or trusted caller context.
 
 ## 9. Current capability inventory and proposed allowlists
 
@@ -225,7 +234,7 @@ Before AGT-3.1:
 - Return a safe outcome indicating the approval workflow is not yet available.
 - Do not implement interrupt/checkpoint/approval/resume as part of the orchestration extension; AGT-3.1 owns it.
 
-AGT-3.1 must rely on the approved PostgreSQL checkpoint and durable recovery foundation when it implements interruption/resumption. ORCH-P1 through ORCH-P4 remain proposed workstreams and are not mandatory prerequisites for AGT-3.1 unless formally approved.
+AGT-3.1 must rely on the approved PostgreSQL-backed LangGraph checkpointing and durable job recovery foundation before relying on interruption/resumption. ORCH-P1 through ORCH-P4 are complete.
 
 ## 11. Scheduling and failure semantics
 

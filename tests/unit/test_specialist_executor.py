@@ -6,6 +6,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from langchain_core.runnables import RunnableConfig
 from pydantic import ValidationError
 
 from support_agent_orchestrator.application.specialist_executor import (
@@ -17,6 +18,8 @@ from support_agent_orchestrator.application.specialist_executor import (
     SpecialistTaskDispatcher,
     build_specialist_system_instruction,
     build_specialist_task_prompt,
+    get_request_auth_token,
+    request_auth_token,
 )
 from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.ports.agents import AgentResponseGenerator, GenerationRequest
@@ -484,6 +487,55 @@ async def test_dispatcher_maps_internal_failure_to_safe_result(
 
 
 # --- 5. Cancellation Propagation ---
+
+
+def test_request_auth_token_provider_reads_only_contextvar() -> None:
+    """Provider returns ContextVar tokens and rejects configurable auth fallback."""
+    assert get_request_auth_token() is None
+
+    with request_auth_token("jwt-contextvar"):
+        assert get_request_auth_token() == "jwt-contextvar"
+
+    assert get_request_auth_token() is None
+
+    runnable_config: RunnableConfig = {
+        "configurable": {"auth_token": "jwt-configurable-dummy"},
+    }
+    with pytest.raises(TypeError):
+        get_request_auth_token(runnable_config)  # type: ignore[call-arg]
+    assert get_request_auth_token() is None
+
+
+def test_request_auth_token_contextvar_resets_after_completion_and_exception() -> None:
+    """Normal completion and exceptions both restore an empty ContextVar."""
+    with request_auth_token("jwt-normal"):
+        assert get_request_auth_token() == "jwt-normal"
+    assert get_request_auth_token() is None
+
+    with pytest.raises(RuntimeError, match="test failure"):
+        with request_auth_token("jwt-exception"):
+            assert get_request_auth_token() == "jwt-exception"
+            raise RuntimeError("test failure")
+    assert get_request_auth_token() is None
+
+
+@pytest.mark.asyncio
+async def test_request_auth_token_contextvar_resets_after_cancellation() -> None:
+    """Cancellation resets the request-scoped token in the cancelled task."""
+    started = asyncio.Event()
+
+    async def wait_for_cancellation() -> None:
+        with request_auth_token("jwt-cancelled"):
+            started.set()
+            await asyncio.sleep(60)
+
+    task = asyncio.create_task(wait_for_cancellation())
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert get_request_auth_token() is None
 
 
 @pytest.mark.asyncio

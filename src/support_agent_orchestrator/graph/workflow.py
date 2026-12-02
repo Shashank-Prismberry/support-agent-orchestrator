@@ -353,7 +353,7 @@ def _node_callable(node: object) -> object:
 
 def _async_supervisor(supervisor: Supervisor) -> Callable[..., object]:
     async def invoke(state: AgentState) -> dict[str, object]:
-        return supervisor(state)
+        return await supervisor.aroute(state)
 
     return invoke
 

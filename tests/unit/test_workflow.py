@@ -53,7 +53,7 @@ class DeterministicRouter:
         self.destination = destination
         self.calls = 0
 
-    def route(self, routing_input: RoutingInput) -> object:
+    async def route(self, routing_input: RoutingInput) -> object:
         self.calls += 1
         return self.destination
 
@@ -328,7 +328,7 @@ async def test_graph_propagates_malformed_analysis_without_routing(
 @pytest.mark.asyncio
 async def test_graph_preserves_safe_router_failure(trusted_context, user_message) -> None:
     class FailingRouter:
-        def route(self, routing_input: RoutingInput) -> object:
+        async def route(self, routing_input: RoutingInput) -> object:
             raise RuntimeError("secret provider detail")
 
     graph = build_orchestration_graph(
