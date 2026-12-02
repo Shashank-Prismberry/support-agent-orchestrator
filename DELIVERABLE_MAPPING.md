@@ -30,7 +30,7 @@ Completion record: implemented independently injected asynchronous Triage, Knowl
 
 ### AGT-2.1 — RAG & MCP Tool Wiring
 
-**Status:** Not started.
+**Status:** In progress — MCP tool wiring implemented; RAG retrieval not implemented.
 
 **Official description:** Connect Knowledge_Agent to `retrieve_kb` and connect Triage_Agent and Billing_Agent to MCP using `langchain-mcp-adapters`.
 
@@ -44,7 +44,9 @@ Implementation:
 
 Tests: mocked adapter contract tests; discovery/invocation; invalid inputs; timeouts/rate limits/unavailability; shared error mapping; explicit registration/allowlists; no direct SQL; no model-supplied tenant identity or KB filters.
 
-Architecture note: the provider-independent KnowledgeRetriever port and result contract are available as an architecture boundary, but no external RAG adapter or MCP integration is implemented. The official AGT-2.1 status remains Not started.
+Implementation record (MCP half, 2026-12-02): production FastMCP stdio client (`infrastructure/adapters/mcp_client.py`) with discovery limited to the six canonical tools, request-scoped JWT forwarding via JSON-RPC `_meta={"authorization": "Bearer <JWT>"}`, specialist allowlists, argument validation, application-owned error translation, evidence creation and the refund gate. Canonical schemas are production-owned in `domain/tool_contract.py`; the error hierarchy and `MCPToolClient` protocol live in `ports/mcp.py`. Verified against deterministic fakes only (`test_production_mcp_client.py`, `test_mock_mcp.py`, `test_mcp_error_boundary.py`, `test_specialist_mcp_integration.py`, `test_mcp_evidence_aggregation_e2e.py`, `test_tool_contract.py`); no live MCP call was made.
+
+Architecture note: the provider-independent `KnowledgeRetriever` port and result contract remain a boundary only. No external RAG adapter exists and no HTTP/worker entry point exists, so the deliverable is not complete. Cross-repository schema discrepancies found during this work are recorded in `docs/PROJECT_HANDOFF.md` §G.1 and were not resolved by editing either contract.
 
 ### AGT-3.1 — Human-in-the-Loop (HITL) Refund Gate
 
@@ -98,7 +100,7 @@ Checks: persona switch uses approved identity flow; streaming displays correctly
 
 ## Proposed workflow-orchestration workstream (not official AGT tasks)
 
-**Status:** Architectural direction approved by project user. ORCH-P1, ORCH-P2, ORCH-P3, and ORCH-P4 are implemented and verified. P4 changes are verified locally and uncommitted. These are proposed workstreams, not official AGT deliverables or team-assigned tasks.
+**Status:** Architectural direction approved by project user. ORCH-P1, ORCH-P2, ORCH-P3, and ORCH-P4 are implemented and verified; ORCH-P1 through ORCH-P4 are merged in `30deca9`. These are proposed workstreams, not official AGT deliverables or team-assigned tasks.
 
 ### ORCH-P1 — Request Analysis and Mode Routing
 
@@ -166,7 +168,7 @@ Acceptance:
 
 ### ORCH-P4 — Aggregation and Reliability
 
-**Status:** Complete (P4.1–P4.5, verified locally, uncommitted).
+**Status:** Complete (P4.1–P4.5; merged in `30deca9`).
 
 Implementation:
 - P4.1 — Aggregation domain contracts: `domain/aggregation.py` (`AggregatedExecutionOutcome`, `TaskOutcomeSummary`, `AggregatedEvidence`, `ExecutionDisposition`).
@@ -187,7 +189,18 @@ Acceptance:
 - Exactly one customer-facing `AIMessage` is appended for Deep workflows.
 - Public `AgentState` retains strictly the 4 canonical fields (`messages`, `user_context`, `active_agent`, `approval_status`).
 - Conversational, Quick, Context, and clarification paths remain unaffected.
-- Verification Snapshot: 607 unit tests passed; focused P4 reliability suites: 176 passed; Ruff clean.
+- Historical Verification Snapshot (at completion): 607 unit tests passed; focused P4 reliability suites: 176 passed; Ruff clean. Superseded counts are recorded in `PROGRESS.md`; the current full unit suite is 881 passed.
+
+## Production LLM, MCP and ingress integration (separate engineering work; no official AGT ID)
+
+**Status:** Implemented and verified against deterministic fakes; present in the working tree, not yet committed.
+
+- Composition root `graph/production.py`: one shared `BaseChatModel` (Groq via `langchain-groq`) and six LangChain structured-output adapters, plus `production_orchestration_lifespan` for MCP connection lifecycle.
+- Adapters: Request Analyzer, Supervisor Router and Execution Planner use `with_structured_output(<wire model>)`; the three Specialist Generators, the Conversational Generator and the Response Synthesizer use `method="json_schema", include_raw=False`. All invoke via `ainvoke()`.
+- Authenticated ingress: `application/ingress.py` + `ports/identity.py` implement Bearer extraction, identity resolution through a port, `/auth/me` payload mapping, ContextVar binding and guaranteed reset. No HTTP endpoint and no live `/auth/me` client exist.
+- Dependency boundaries: canonical MCP schemas (`domain/tool_contract.py`), MCP errors (`ports/mcp.py`) and `SupervisorRoutingError` (`ports/routing.py`); `test_architecture_boundaries.py` enforces the direction.
+- Verification: 881 unit tests passed, 1 live MCP stdio smoke test deselected, 900 collected; Ruff and compile checks clean. This does not advance any official AGT status beyond AGT-2.1's partial progress.
+- Deferred here: live Groq verification, live Backend verification, and the external RAG adapter.
 
 ## Cross-cutting requirements
 

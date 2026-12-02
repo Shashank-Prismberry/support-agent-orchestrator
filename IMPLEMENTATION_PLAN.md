@@ -112,7 +112,9 @@ START
 
 The orchestrator is the only component that schedules tasks. It runs independent ready tasks concurrently within a configured bound. A task becomes ready only when all dependencies have succeeded. Failed prerequisites block dependent tasks; unrelated tasks may continue when safe. The workflow terminates when every task is terminal or a workflow bound is reached.
 
-**Current implementation status:** ORCH-P1, ORCH-P2, ORCH-P3, and ORCH-P4 are implemented and verified. The workflow executes Deep DAG plans via `DagScheduler`, aggregates terminal outcomes via `AggregationService`, and synthesizes customer-facing responses via `ResponseSynthesisService` producing a terminal `DagExecutionState` and `AggregatedExecutionOutcome` inside `WorkflowResult`. P4 implementation is verified locally and uncommitted. AGT-2.1 MCP/RAG adapters and external integrations remain not started and are tracked separately.
+**Current implementation status:** ORCH-P1 through ORCH-P4 are implemented, verified and merged. The workflow executes Deep DAG plans via `DagScheduler`, aggregates terminal outcomes via `AggregationService`, and synthesizes customer-facing responses via `ResponseSynthesisService`, producing a terminal `DagExecutionState` and `AggregatedExecutionOutcome` inside `WorkflowResult`. Production composition now exists (`graph/production.py`): one shared Groq `BaseChatModel` and six structured-output adapters, plus the MCP tool wiring with request-scoped JWT forwarding. The external **RAG** adapter, the HTTP/SSE transport and the worker process remain not started.
+
+Per `AGENTS.md` §4 and `docs/ORCHESTRATION_DESIGN.md` §3, Quick/Context responses come from the single dispatched specialist and intentionally bypass Deep's aggregation/synthesis path; aggregation requires a validated plan and a terminal DAG state that only Deep produces.
 
 Use one central LangGraph with ordinary nodes and explicit conditional transitions initially. Do not add individual specialist subgraphs unless separately approved.
 
@@ -163,6 +165,8 @@ Currently defined capabilities are exactly:
 - `update_ticket_status`
 - `add_internal_note`
 - `issue_refund`
+
+The MCP half of AGT-2.1 is implemented: `infrastructure/adapters/mcp_client.py` (`ProductionMCPClient` over FastMCP stdio), `ports/mcp.py` (error hierarchy and `MCPToolClient`), `domain/tool_contract.py` (production-owned canonical schemas consumed by the dispatcher and the test double) and the dispatcher in `application/specialist_executor.py`. No RAG adapter exists yet.
 
 Do not invent invoice/payment lookup, reconciliation, note-reading or other tools. The sample Deep scenario involving invoice/payment reconciliation is not executable with the current tool set. If a user request requires unavailable operations, report the limitation.
 
@@ -255,8 +259,9 @@ PostgreSQL-backed LangGraph checkpointing and durable job recovery are foundatio
 
 ## 11. Dependencies
 
-- `langchain-mcp-adapters` is required by the official AGT-2.1 mapping. Verify version/API compatibility before implementation.
-- A direct HTTP client dependency for RAG (for example `httpx`) may be needed if the adapter uses HTTP. Confirm existing dependencies and explain the direct dependency before adding it.
+- MCP transport is implemented with FastMCP through the `langchain[mcp]` extra rather than the separate `langchain-mcp-adapters` distribution. Verify version/API compatibility before changing it.
+- `langchain-groq` supplies `ChatGroq` and `langchain-core` supplies the structured-output API. `ChatModelFactory` supports exactly one provider today.
+- A direct HTTP client dependency for RAG (for example `httpx`) may be needed if the adapter uses HTTP. Confirm existing dependencies and explain the direct dependency before adding it. Note that `fastapi` and `httpx` are **not** current dependencies, so no HTTP API exists yet.
 - No additional workflow engine is proposed; use existing LangGraph and Pydantic.
 - Do not assume a specific LLM supports structured output or tool calling. A deterministic plan validator is mandatory regardless of how plans are proposed.
 
@@ -265,7 +270,7 @@ PostgreSQL-backed LangGraph checkpointing and durable job recovery are foundatio
 Official AGT tasks remain unchanged and in their existing order:
 1. AGT-1.1 — LangGraph State & Supervisor Node (completed)
 2. AGT-1.2 — Specialized Sub-Agent Nodes (completed)
-3. AGT-2.1 — RAG & MCP Tool Wiring (not started)
+3. AGT-2.1 — RAG & MCP Tool Wiring (in progress: MCP tool wiring implemented, RAG adapter not started)
 4. AGT-3.1 — Human-in-the-Loop (HITL) Refund Gate
 5. AGT-3.2 — Graceful RBAC Refusal Handling
 6. AGT-4.1 — Adversarial Red-Teaming Suite
@@ -275,9 +280,9 @@ Separately proposed orchestration work (IDs below are placeholders, not official
 - **ORCH-P1 — Request Analysis and Mode Routing (complete):** typed four-mode analysis, sanitized bounded analyzer input, Conversational response routing, and Quick/Context routing while preserving the one-specialist path with bounded session history.
 - **ORCH-P2 — Deep Planning and Plan Validation (complete, P2.1–P2.6):** strict task/planning contracts, provider-independent Planner port, analyzer-input reuse, deterministic task/dependency DAG validation, application PlanningService and plan-only graph integration. Planned tasks contain IDs, specialist assignments, objectives, expected outputs and dependencies; no capability names or arguments. Bounds include 10 tasks, dependency depth 5, 10 expected outputs per task, 500-character objectives and 300-character expected outputs. Deep tasks are not executed.
 - **ORCH-P3 — Workflow Execution and Specialist Task Contract (complete, P3.1–P3.5.2):** execution domain contracts (`TaskResult`, `DagExecutionState`, `EvidenceRef`), provider-independent specialist task execution port and dispatcher (`SpecialistTaskDispatcher`), central DAG scheduler (`DagScheduler`) with bounded concurrency, individual task timeouts, workflow deadlines, deterministic state transitions, worker cancellation cleanup, and LangGraph integration with explicit scheduler injection. Tested across diamond DAGs, sequential/simultaneous failures, and worker cancellation isolation.
-- **ORCH-P4 — Aggregation and Reliability (complete, P4.1–P4.5, uncommitted):** aggregation domain models (`AggregatedExecutionOutcome`, `TaskOutcomeSummary`, `AggregatedEvidence`), provider-independent aggregation port (`ResultAggregator`), deterministic aggregation service (`AggregationService`), customer-facing response synthesis (`ResponseSynthesisService`) with structured citation verification against authoritative evidence, fallback on false-success claims, and LangGraph workflow integration (`dag_executor -> aggregator -> END`).
+- **ORCH-P4 — Aggregation and Reliability (complete, P4.1–P4.5, merged in `30deca9`):** aggregation domain models (`AggregatedExecutionOutcome`, `TaskOutcomeSummary`, `AggregatedEvidence`), provider-independent aggregation port (`ResultAggregator`), deterministic aggregation service (`AggregationService`), customer-facing response synthesis (`ResponseSynthesisService`) with structured citation verification against authoritative evidence, fallback on false-success claims, and LangGraph workflow integration (`dag_executor -> aggregator -> END`).
 
-ORCH-P1/P2/P3/P4 are proposed workstreams, separate from the official AGT deliverables. Their completion does not change official AGT statuses. In particular, AGT-2.1 external MCP/RAG adapter integration remains not started.
+ORCH-P1/P2/P3/P4 are proposed workstreams, separate from the official AGT deliverables. Their completion does not change official AGT statuses. In particular, the external RAG adapter remains not started, the Agent still has no HTTP/worker entry point, and AGT-2.1 is therefore not complete.
 
 Recommended sequencing:
 1. Complete/review AGT-2.1 capability contracts and adapters, with refund invocation safely gated pending AGT-3.1.

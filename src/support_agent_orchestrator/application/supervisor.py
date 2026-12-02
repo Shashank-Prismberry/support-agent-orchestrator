@@ -6,7 +6,12 @@ from langchain_core.messages import AnyMessage
 
 from support_agent_orchestrator.domain.input import validate_internal_user_context
 from support_agent_orchestrator.domain.state import ActiveAgent, AgentState, sanitize_messages
-from support_agent_orchestrator.ports.routing import RoutingInput, RoutingMessage, SupervisorRouter
+from support_agent_orchestrator.ports.routing import (
+    RoutingInput,
+    RoutingMessage,
+    SupervisorRouter,
+    SupervisorRoutingError,
+)
 
 _SUPPORTED_DESTINATIONS: frozenset[str] = frozenset({"triage", "knowledge", "billing"})
 _DEFAULT_DESTINATION: ActiveAgent = "triage"
@@ -16,24 +21,20 @@ class InvalidTrustedContextError(ValueError):
     """Raised when graph state did not originate from the trusted boundary."""
 
 
-class SupervisorRoutingError(RuntimeError):
-    """Raised when the injected routing provider cannot produce a decision."""
-
-
 class Supervisor:
     """Route a request to a specialist without executing specialist work."""
 
     def __init__(self, router: SupervisorRouter) -> None:
         self._router = router
 
-    def __call__(self, state: AgentState) -> dict[str, ActiveAgent]:
+    async def aroute(self, state: AgentState) -> dict[str, ActiveAgent]:
         self._require_trusted_context(state)
         routing_input = _create_routing_input(sanitize_messages(state["messages"]))
 
         destination: object | None = None
         provider_failed = False
         try:
-            destination = self._router.route(routing_input)
+            destination = await self._router.route(routing_input)
         except Exception:
             provider_failed = True
 

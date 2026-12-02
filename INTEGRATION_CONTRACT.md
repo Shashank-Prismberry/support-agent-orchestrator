@@ -52,7 +52,9 @@ Follow `docs/CONTRACTS.md` exactly:
 - Forward bearer credentials only to downstream services that require them.
 - Downstream authorization is authoritative, especially for sensitive operations.
 
-The existing `InternalGraphInput` validates/sanitizes an in-process boundary; it does not authenticate the caller. The future API/worker boundary must authenticate and resolve trusted context before creating graph input.
+`InternalGraphInput` validates/sanitizes an in-process boundary; it does not authenticate the caller. The API/worker boundary must authenticate and resolve trusted context before creating graph input.
+
+**Current state:** the in-process half of that lifecycle now exists in `application/ingress.py` (`AuthenticatedRequestService`, `extract_bearer_token`, `identity_context_from_auth_me`, `RequestGraphInvoker`) with `ports/identity.py` (`IdentityResolver`). It extracts the Bearer token, resolves identity through the resolver port, maps the documented payload to `TrustedUserContext`, binds the JWT in a ContextVar for the graph invocation, and resets it in `finally` on success, exception and cancellation. There is **no HTTP transport and no live `/auth/me` client**: `fastapi` and `httpx` are not dependencies. `identity_context_from_auth_me` reads only the documented §2.C fields and ignores the extra `user_id` the Backend currently returns (see `docs/PROJECT_HANDOFF.md` §G.1).
 
 ## 4. Error envelope
 
@@ -84,16 +86,20 @@ AGT-2.1 uses `langchain-mcp-adapters`. The six canonical tools are:
 - `add_internal_note`
 - `issue_refund`
 
-Schemas, transport, required arguments, permission checks and error mapping come from the shared contract/current MCP implementation. Backend/MCP remains authoritative for side effects.
+Schemas, transport, required arguments, permission checks and error mapping come from the shared contract/current MCP implementation. Backend/MCP remains authoritative for side effects. Field-by-field differences between §6 and the served schemas are recorded in `docs/PROJECT_HANDOFF.md` §G.1 and must not be "fixed" unilaterally.
 
-MCP discovery belongs inside the adapter. Discovery does not automatically make a tool available to a specialist or model. Register only the six canonical tools and enforce explicit application-level allowlists.
+MCP discovery belongs inside the adapter. Discovery does not automatically make a tool available to a specialist or model. Only the six canonical tools are registered and explicit application-level allowlists are enforced.
 
-Proposed default mapping:
-- Triage: ticket details/search/create/status update/internal note (internal note only in staff-authorized flows).
-- Knowledge: no MCP tools by default.
-- Billing: refund issuance only, subject to the shared approval boundary.
+**Implemented integration (MCP half of AGT-2.1):**
 
-This mapping is an application exposure proposal, not an authorization policy. Backend/MCP authorization remains authoritative.
+- Transport: `infrastructure/adapters/mcp_client.py` — `ProductionMCPClient` over FastMCP stdio (`Client` + `StdioTransport`), configured from `MCP_SERVER_COMMAND` / `MCP_SERVER_ARGS` / `MCP_SERVER_CWD` / `MCP_TIMEOUT_SECONDS` by `graph/production.py::build_mcp_client_config`. `production_orchestration_lifespan` owns connect/discover/close.
+- Contract ownership: `domain/tool_contract.py` holds `CANONICAL_TOOL_NAMES`, `CANONICAL_TOOL_DEFINITIONS` and the `CanonicalToolDefinition` used by both the dispatcher and the test double. `ports/mcp.py` holds the `MCPToolClient` protocol and the `MCPClientError` hierarchy.
+- Credential forwarding: `call_tool(..., auth_token=...)` sends the JWT only as JSON-RPC `_meta={"authorization": "Bearer <JWT>"}`. The token is read from the request-scoped ContextVar, never from `RunnableConfig`, and is never logged, returned or persisted. Arguments are filtered against `UNTRUSTED_ARGUMENT_FIELDS`.
+- Errors: `MCPConnectionError` → `MCP_UNAVAILABLE`, `MCPToolNotFoundError` → `NOT_FOUND`, `MCPProtocolError` → `MCP_PROTOCOL_ERROR`, missing credential → `UNAUTHORIZED`. Non-transport failures are contained as `PROVIDER_FAILURE` and logged by exception type only.
+- Actual application allowlists: Triage → `get_ticket_details`, `search_tickets`, `create_ticket`, `update_ticket_status`, `add_internal_note`; Billing → `issue_refund`; Knowledge → empty set (no MCP tools).
+- Refund gate: amounts must be finite and positive; anything above `$100.00` is blocked while AGT-3.1 does not exist. No approval token is ever fabricated.
+
+Not implemented: the external RAG adapter, and any HTTP layer that would carry these calls between services. Backend/MCP authorization remains authoritative.
 
 ## 7. RAG
 
@@ -114,7 +120,8 @@ The adapter may be prepared before AGT-3.1, but do not invoke a refund that requ
 The workflow classifies requests as Conversational, Quick, Context or Deep:
 - Conversational: Analyzer → lightweight conversational response → END; no Supervisor or specialist.
 - Quick/Context: Analyzer → Supervisor → exactly one specialist.
-- Deep target: Analyzer → Planner → validated plan → central Workflow Orchestrator → specialist tasks → Aggregator. Current implementation stops after the validated plan and does not execute tasks.
+- Deep: Analyzer → Planner → validated plan → `DagScheduler` → specialist tasks → `AggregationService` → `ResponseSynthesisService` → END. Implemented. Deep does not pass through the Supervisor.
+- Quick/Context respond from the single dispatched specialist's `TaskResult`; Deep-only aggregation and response synthesis are intentionally not applied to them (see `docs/ORCHESTRATION_DESIGN.md` §3).
 
 Specialists cannot invoke one another. The central orchestrator owns task scheduling/dependencies. The planner cannot grant capabilities or set trusted identity/tenant/permission data.
 
@@ -124,8 +131,9 @@ See `docs/ORCHESTRATION_DESIGN.md` for detailed proposed interfaces and executio
 
 ## 10. Integration topics to verify with owners
 
+- Live Backend `/auth/me` behavior for the implemented ingress service, including the `id` vs `user_id` discrepancy (`docs/PROJECT_HANDOFF.md` §G.1).
 - RAG authentication and trusted tenant/access-tier propagation.
-- MCP transport/session lifecycle and preservation of the shared error envelope.
+- Confirmation that the implemented MCP transport/error behavior matches the served contract, and resolution of the §6 optionality/extensions discrepancies.
 - Exact permissions for `search_tickets` and `create_ticket` as implemented by MCP.
 - No note-read tool is defined; do not assume one.
 - Refund approval concurrency, token replay and AGT-3.1 resume behavior.

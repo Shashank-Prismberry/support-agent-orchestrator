@@ -22,4 +22,8 @@ class RoutingInput:
 class SupervisorRouter(Protocol):
     """Select an agent from sanitized text without authorization input."""
 
-    def route(self, routing_input: RoutingInput) -> object: ...
+    async def route(self, routing_input: RoutingInput) -> object: ...
+
+
+class SupervisorRoutingError(RuntimeError):
+    """Raised when the routing provider cannot produce a supported decision."""

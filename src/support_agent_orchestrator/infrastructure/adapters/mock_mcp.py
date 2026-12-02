@@ -1,0 +1,600 @@
+"""Test-only Mock MCP Client double simulating FastMCP Client interface.
+
+FOR TESTING AND DEVELOPMENT PURPOSES ONLY.
+DO NOT USE AS A PRODUCTION MCP CONNECTION.
+
+This double enables developing and testing the authenticated MCP infrastructure adapter
+without requiring a live MCP server process or Backend services. Its tool schemas come
+from the production-owned ``domain.tool_contract`` module; it does not own them.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
+from typing import Any, Final
+
+from support_agent_orchestrator.domain.tool_contract import (
+    CANONICAL_TOOL_DEFINITIONS,
+    CanonicalToolDefinition,
+)
+from support_agent_orchestrator.domain.tool_contract import (
+    CANONICAL_TOOL_NAMES as CANONICAL_TOOL_NAMES,
+)
+
+VALID_TICKET_STATUSES: Final[frozenset[str]] = frozenset(
+    {"open", "in_progress", "resolved", "closed"}
+)
+VALID_TICKET_PRIORITIES: Final[frozenset[str]] = frozenset({"low", "medium", "high", "urgent"})
+VALID_TICKET_CATEGORIES: Final[frozenset[str]] = frozenset(
+    {"billing", "technical", "account", "general", "product", "security"}
+)
+VALID_CHANNELS: Final[frozenset[str]] = frozenset({"web", "chat", "email", "phone"})
+
+
+def success_response(data: Any) -> dict[str, Any]:
+    """Create a standardized successful response envelope matching Contract v3.0."""
+    return {
+        "success": True,
+        "data": data,
+        "error": None,
+    }
+
+
+def error_response(code: str, message: str, details: Any = None) -> dict[str, Any]:
+    """Create a standardized error response envelope matching Contract v3.0."""
+    return {
+        "success": False,
+        "data": None,
+        "error": {
+            "code": code,
+            "message": message,
+            "details": details,
+        },
+    }
+
+
+@dataclass
+class MockCallToolResult:
+    """Simulated CallToolResult mirroring FastMCP client output."""
+
+    content: list[dict[str, Any]]
+    structured_content: dict[str, Any]
+    data: dict[str, Any]
+    is_error: bool = False
+    meta: dict[str, Any] = field(default_factory=dict)
+
+
+class MockMCPClient:
+    """Deterministic, test-only MCP client double simulating FastMCP Client interface.
+
+    FOR TESTING AND DEVELOPMENT PURPOSES ONLY.
+    DO NOT USE AS A PRODUCTION MCP CONNECTION.
+
+    Key Properties:
+    - Stateless with respect to caller credentials (no shared mutable active_token).
+    - Supports per-invocation `meta={"authorization": "Bearer <fake-token>"}`.
+    - Zero credential storage in instance attributes, state, or returned results.
+    - Deterministic execution of the 6 canonical tools and contract error responses.
+    """
+
+    def __init__(self) -> None:
+        self._tools = CANONICAL_TOOL_DEFINITIONS
+
+    async def __aenter__(self) -> MockMCPClient:
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_val: BaseException | None,
+        exc_tb: Any,
+    ) -> None:
+        pass
+
+    async def list_tools(self) -> list[CanonicalToolDefinition]:
+        """Discover tools exposed by the mock MCP server."""
+        return list(self._tools.values())
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        raise_on_error: bool = False,
+        meta: dict[str, Any] | None = None,
+    ) -> MockCallToolResult:
+        """Invoke a tool deterministically with per-call metadata authentication."""
+        args = arguments or {}
+
+        # 1. Validate tool exists
+        if name not in self._tools:
+            return self._build_result(
+                error_response(
+                    "NOT_FOUND",
+                    f"Tool '{name}' is not registered on the MCP server.",
+                    details={"tool_name": name},
+                ),
+                is_error=True,
+            )
+
+        # 2. Extract and authenticate request-scoped token from meta
+        auth_error = self._authenticate_meta(name, meta)
+        if auth_error is not None:
+            return self._build_result(auth_error, is_error=True)
+
+        # 3. Check for explicit error triggers passed in arguments
+        explicit_error = self._check_explicit_error_triggers(args)
+        if explicit_error is not None:
+            return self._build_result(explicit_error, is_error=True)
+
+        # 4. Dispatch to tool-specific deterministic handler
+        handler = getattr(self, f"_handle_{name}", None)
+        if handler is None:
+            return self._build_result(
+                error_response("INTERNAL_ERROR", f"Handler for tool '{name}' not implemented."),
+                is_error=True,
+            )
+
+        response_envelope = handler(args, meta)
+        is_error = not response_envelope.get("success", False)
+        return self._build_result(response_envelope, is_error=is_error)
+
+    def _authenticate_meta(
+        self,
+        tool_name: str,
+        meta: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        """Verify request-scoped metadata without storing the token in instance state."""
+        if not meta or not isinstance(meta, dict):
+            return error_response(
+                "UNAUTHORIZED",
+                "A verified Bearer session token via MCP _meta is required.",
+                details={"error_type": "MissingMetadata"},
+            )
+
+        raw_auth = meta.get("authorization") or meta.get("Authorization")
+        if not raw_auth or not isinstance(raw_auth, str):
+            return error_response(
+                "UNAUTHORIZED",
+                "A verified Bearer session token via MCP _meta is required.",
+                details={"error_type": "MissingAuthorizationHeader"},
+            )
+
+        token_str = raw_auth.strip()
+        if not token_str.lower().startswith("bearer "):
+            return error_response(
+                "UNAUTHORIZED",
+                "Invalid Authorization scheme: Bearer token is required.",
+                details={"error_type": "InvalidScheme"},
+            )
+
+        raw_token = token_str[7:].strip()
+        if not raw_token or raw_token in ("unauthorized-token", "invalid-token"):
+            return error_response(
+                "UNAUTHORIZED",
+                "Session token is invalid or expired.",
+                details={"error_type": "InvalidToken"},
+            )
+
+        if raw_token == "forbidden-token":
+            return error_response(
+                "FORBIDDEN",
+                f"Permission denied for '{tool_name}'. Caller lacks required permissions.",
+                details={"error_type": "Forbidden", "tool": tool_name},
+            )
+
+        # Role-based simulation: customer token lacks staff permissions
+        if raw_token == "customer-token":
+            if tool_name == "add_internal_note":
+                return error_response(
+                    "FORBIDDEN",
+                    "Only staff with 'ticket.note:write' permission can add internal notes.",
+                    details={
+                        "error_type": "PermissionDenied",
+                        "tool": tool_name,
+                        "required_permissions": ["ticket.note:write"],
+                    },
+                )
+            if tool_name == "issue_refund":
+                return error_response(
+                    "FORBIDDEN",
+                    "Only users with 'refund.issue' permission can execute refunds.",
+                    details={
+                        "error_type": "PermissionDenied",
+                        "tool": tool_name,
+                        "required_permissions": ["refund.issue"],
+                    },
+                )
+
+        return None
+
+    def _check_explicit_error_triggers(
+        self,
+        args: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Check for explicit test-driven error triggers in arguments."""
+        trigger = args.get("error_trigger")
+        if trigger == "VALIDATION_ERROR":
+            return error_response(
+                "VALIDATION_ERROR",
+                "Deterministic validation failure triggered by test argument.",
+                details={"trigger": "VALIDATION_ERROR"},
+            )
+        if trigger == "BACKEND_UNAVAILABLE":
+            return error_response(
+                "BACKEND_UNAVAILABLE",
+                "Backend service is temporarily unavailable (HTTP 503).",
+                details={"service": "support_ai-backend", "retry_after": 5},
+            )
+        if trigger == "NOT_FOUND":
+            return error_response(
+                "NOT_FOUND",
+                "Resource not found triggered by test argument.",
+                details={"trigger": "NOT_FOUND"},
+            )
+        return None
+
+    # -------------------------------------------------------------------------
+    # Canonical Tool Handlers (Deterministic & Synthetic)
+    # -------------------------------------------------------------------------
+
+    def _handle_get_ticket_details(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        ticket_id = args.get("ticket_id")
+        if not ticket_id or not str(ticket_id).strip():
+            return error_response(
+                "VALIDATION_ERROR",
+                "Field 'ticket_id' is required.",
+                details={"missing": ["ticket_id"]},
+            )
+
+        str_id = str(ticket_id).strip()
+
+        # Check negative integer ID
+        try:
+            int_id = int(str_id)
+            if int_id <= 0:
+                return error_response("VALIDATION_ERROR", "Ticket ID must be greater than zero.")
+        except ValueError:
+            pass
+
+        if str_id in ("NOT_FOUND", "non-existent", "99999"):
+            return error_response(
+                "NOT_FOUND",
+                f"Ticket with ID '{str_id}' not found.",
+                details={"ticket_id": str_id},
+            )
+
+        if str_id == "BACKEND_UNAVAILABLE":
+            return error_response(
+                "BACKEND_UNAVAILABLE",
+                "Backend service is temporarily unavailable (HTTP 503).",
+                details={"service": "support_ai-backend", "retry_after": 5},
+            )
+
+        return success_response(
+            {
+                "ticket_id": str_id,
+                "title": "Cannot access subscription billing invoice",
+                "description": "User reported 403 error when downloading PDF invoice.",
+                "status": "open",
+                "priority": "medium",
+                "category": "billing",
+                "customer_id": "cust-8821-ab",
+                "channel": "web",
+                "created_at": "2026-11-28T10:00:00Z",
+                "updated_at": "2026-11-29T14:30:00Z",
+                "notes": [
+                    {
+                        "id": "note-1",
+                        "note": "Verified customer subscription active in Stripe.",
+                        "created_at": "2026-11-28T10:15:00Z",
+                    }
+                ],
+            }
+        )
+
+    def _handle_search_tickets(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        status = args.get("status")
+        if status and status not in VALID_TICKET_STATUSES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid status '{status}'. Must be one of {sorted(VALID_TICKET_STATUSES)}.",
+            )
+
+        priority = args.get("priority")
+        if priority and priority not in VALID_TICKET_PRIORITIES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid priority '{priority}'. Must be one of {sorted(VALID_TICKET_PRIORITIES)}.",
+            )
+
+        limit = args.get("limit", 10)
+        offset = args.get("offset", 0)
+
+        if not isinstance(limit, int) or limit < 1 or limit > 50:
+            return error_response(
+                "VALIDATION_ERROR", "Field 'limit' must be an integer between 1 and 50."
+            )
+        if not isinstance(offset, int) or offset < 0:
+            return error_response(
+                "VALIDATION_ERROR",
+                "Field 'offset' must be a non-negative integer.",
+            )
+
+        query = args.get("query")
+        category = args.get("category")
+
+        return success_response(
+            {
+                "total": 1,
+                "limit": limit,
+                "offset": offset,
+                "tickets": [
+                    {
+                        "ticket_id": "TCK-1001",
+                        "title": f"Matching query: {query}"
+                        if query
+                        else "Subscription billing invoice issue",
+                        "status": status or "open",
+                        "priority": priority or "medium",
+                        "category": category or "billing",
+                    }
+                ],
+            }
+        )
+
+    def _handle_create_ticket(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        title = (args.get("title") or args.get("subject") or "").strip()
+        description = (args.get("description") or "").strip()
+
+        if len(title) < 3:
+            return error_response(
+                "VALIDATION_ERROR",
+                "Ticket title must be at least 3 characters.",
+                details={"field": "title", "min_length": 3},
+            )
+        if len(description) < 5:
+            return error_response(
+                "VALIDATION_ERROR",
+                "Ticket description must be at least 5 characters.",
+                details={"field": "description", "min_length": 5},
+            )
+
+        category = args.get("category", "general")
+        if category not in VALID_TICKET_CATEGORIES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid category '{category}'. Must be one of {sorted(VALID_TICKET_CATEGORIES)}.",
+            )
+
+        priority = args.get("priority", "medium")
+        if priority not in VALID_TICKET_PRIORITIES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid priority '{priority}'. Must be one of {sorted(VALID_TICKET_PRIORITIES)}.",
+            )
+
+        channel = args.get("channel", "web")
+        if channel not in VALID_CHANNELS:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid channel '{channel}'. Must be one of {sorted(VALID_CHANNELS)}.",
+            )
+
+        return success_response(
+            {
+                "ticket_id": "TCK-9001",
+                "title": title,
+                "description": description,
+                "status": "open",
+                "priority": priority,
+                "category": category,
+                "channel": channel,
+                "customer_id": args.get("customer_id", "cust-auto"),
+                "product_name": args.get("product_name"),
+                "created_at": "2026-11-30T16:00:00Z",
+            }
+        )
+
+    def _handle_update_ticket_status(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        ticket_id = args.get("ticket_id")
+        if not ticket_id or not str(ticket_id).strip():
+            return error_response(
+                "VALIDATION_ERROR",
+                "Field 'ticket_id' is required.",
+                details={"missing": ["ticket_id"]},
+            )
+
+        status = args.get("status")
+        if not status or status not in VALID_TICKET_STATUSES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid status '{status}'. Must be one of {sorted(VALID_TICKET_STATUSES)}.",
+            )
+
+        str_id = str(ticket_id).strip()
+        if str_id in ("NOT_FOUND", "non-existent", "99999"):
+            return error_response(
+                "NOT_FOUND",
+                f"Ticket with ID '{str_id}' not found.",
+                details={"ticket_id": str_id},
+            )
+
+        return success_response(
+            {
+                "ticket_id": str_id,
+                "previous_status": "open",
+                "new_status": status,
+                "reason": args.get("reason") or "Status updated by specialist workflow.",
+                "updated_at": "2026-11-30T16:05:00Z",
+            }
+        )
+
+    def _handle_add_internal_note(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        ticket_id = args.get("ticket_id")
+        if not ticket_id or not str(ticket_id).strip():
+            return error_response(
+                "VALIDATION_ERROR",
+                "Field 'ticket_id' is required.",
+                details={"missing": ["ticket_id"]},
+            )
+
+        note = args.get("note")
+        if not note or not str(note).strip():
+            return error_response(
+                "VALIDATION_ERROR",
+                "Field 'note' must not be empty.",
+                details={"missing": ["note"]},
+            )
+
+        str_note = str(note).strip()
+        if len(str_note) > 10000:
+            return error_response(
+                "VALIDATION_ERROR",
+                "Note length cannot exceed 10000 characters.",
+            )
+
+        str_id = str(ticket_id).strip()
+        if str_id in ("NOT_FOUND", "non-existent", "99999"):
+            return error_response(
+                "NOT_FOUND",
+                f"Ticket with ID '{str_id}' not found.",
+                details={"ticket_id": str_id},
+            )
+
+        return success_response(
+            {
+                "ticket_id": str_id,
+                "note_id": "note-9901",
+                "note": str_note,
+                "created_at": "2026-11-30T16:10:00Z",
+            }
+        )
+
+    def _handle_issue_refund(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        invoice_id = args.get("invoice_id")
+        if not invoice_id or not str(invoice_id).strip():
+            return error_response(
+                "VALIDATION_ERROR",
+                "Field 'invoice_id' is required.",
+                details={"missing": ["invoice_id"]},
+            )
+
+        amount_val = args.get("amount")
+        if amount_val is None:
+            return error_response(
+                "VALIDATION_ERROR",
+                "Field 'amount' is required.",
+                details={"missing": ["amount"]},
+            )
+
+        try:
+            amount_decimal = Decimal(str(amount_val))
+            if amount_decimal <= Decimal("0"):
+                return error_response(
+                    "VALIDATION_ERROR", "Refund amount must be greater than zero."
+                )
+        except (InvalidOperation, TypeError):
+            return error_response("VALIDATION_ERROR", f"Invalid refund amount '{amount_val}'.")
+
+        reason = args.get("reason")
+        if not reason or len(str(reason).strip()) < 3:
+            return error_response(
+                "VALIDATION_ERROR",
+                "Reason must be at least 3 characters.",
+                details={"field": "reason", "min_length": 3},
+            )
+
+        idempotency_key = args.get("idempotency_key")
+        if not idempotency_key or len(str(idempotency_key).strip()) < 8:
+            return error_response(
+                "VALIDATION_ERROR",
+                "Idempotency key must be at least 8 characters.",
+                details={"field": "idempotency_key", "min_length": 8},
+            )
+
+        str_inv_id = str(invoice_id).strip()
+        if str_inv_id in ("NOT_FOUND", "inv-not-found"):
+            return error_response(
+                "NOT_FOUND",
+                f"Invoice '{str_inv_id}' not found.",
+                details={"invoice_id": str_inv_id},
+            )
+
+        if str_inv_id == "BACKEND_UNAVAILABLE":
+            return error_response(
+                "BACKEND_UNAVAILABLE",
+                "Backend service is temporarily unavailable (HTTP 503).",
+                details={"service": "support_ai-backend", "retry_after": 5},
+            )
+
+        # High-value refunds (> $100.00) require approval
+        approval_token = args.get("approval_token")
+        if amount_decimal > Decimal("100.00"):
+            if not approval_token or approval_token in (
+                "pending",
+                "REQUIRES_APPROVAL",
+            ):
+                return error_response(
+                    "REQUIRES_APPROVAL",
+                    "Refunds exceeding $100.00 require human-in-the-loop admin approval.",
+                    details={
+                        "amount": float(amount_decimal),
+                        "threshold": 100.0,
+                        "requires_approval": True,
+                    },
+                )
+
+        return success_response(
+            {
+                "refund_id": "ref-5544-zz",
+                "invoice_id": str_inv_id,
+                "amount": float(amount_decimal),
+                "currency": "USD",
+                "status": "processed",
+                "idempotency_key": str(idempotency_key),
+                "processed_at": "2026-11-30T16:15:00Z",
+            }
+        )
+
+    def _build_result(
+        self,
+        response_envelope: dict[str, Any],
+        is_error: bool = False,
+    ) -> MockCallToolResult:
+        """Construct a MockCallToolResult ensuring zero credential leakage."""
+        serialized = json.dumps(response_envelope)
+        content_block = {"type": "text", "text": serialized}
+        return MockCallToolResult(
+            content=[content_block],
+            structured_content=response_envelope,
+            data=response_envelope,
+            is_error=is_error,
+            meta={"io.modelcontextprotocol/mock": True},
+        )

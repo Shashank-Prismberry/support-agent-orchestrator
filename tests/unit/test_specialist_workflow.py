@@ -18,7 +18,7 @@ from support_agent_orchestrator.application.specialists import (
     build_specialist_nodes,
 )
 from support_agent_orchestrator.application.supervisor import InvalidTrustedContextError
-from support_agent_orchestrator.domain.execution import TaskResult
+from support_agent_orchestrator.domain.execution import EvidenceRef, TaskResult
 from support_agent_orchestrator.domain.input import create_internal_graph_input
 from support_agent_orchestrator.domain.planning import PlannedTask, PlanProposal, ValidatedPlan
 from support_agent_orchestrator.domain.request_analysis import RequestAnalysis
@@ -41,7 +41,7 @@ class Router:
         self.destination = destination
         self.calls = 0
 
-    def route(self, request: RoutingInput):
+    async def route(self, request: RoutingInput):
         self.calls += 1
         return self.destination
 
@@ -94,6 +94,45 @@ class Generator:
         self.calls += 1
         self.received = request
         return self.text
+
+
+class ToolGenerator:
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def generate(self, request: GenerationRequest):
+        self.calls += 1
+        return {
+            "tool_name": "get_ticket_details",
+            "arguments": {"ticket_id": "769a2504-7c6c-5950-88f9-6382cfeafd12"},
+        }
+
+
+class ToolExecutor:
+    def __init__(self) -> None:
+        self.calls: list[SpecialistTaskRequest] = []
+
+    async def execute_tool_decision(
+        self,
+        request: SpecialistTaskRequest,
+        tool_name: str,
+        arguments: dict[str, object],
+    ) -> TaskResult:
+        self.calls.append(request)
+        assert tool_name == "get_ticket_details"
+        assert arguments["ticket_id"] == "769a2504-7c6c-5950-88f9-6382cfeafd12"
+        return TaskResult(
+            task_id=request.task_id,
+            status="succeeded",
+            summary="Ticket 769a2504-7c6c-5950-88f9-6382cfeafd12 is open.",
+            evidence=(
+                EvidenceRef(
+                    source_type="ticket",
+                    identifier="769a2504-7c6c-5950-88f9-6382cfeafd12",
+                    summary="Ticket is open.",
+                ),
+            ),
+        )
 
 
 def specialist_set():
@@ -380,6 +419,47 @@ async def test_graph_routes_one_specialist_to_end(
     assert planner.calls == 0
     assert router.calls == 1
     assert sum(node._generator.calls for node in specialists.values()) == 1
+    assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["quick", "context"])
+async def test_graph_dispatches_structured_tool_decision_from_quick_or_context(
+    trusted_context,
+    user_message,
+    mode,
+) -> None:
+    analyzer = Analyzer(mode)
+    router = Router("triage")
+    tool_generator = ToolGenerator()
+    tool_executor = ToolExecutor()
+    specialists = build_specialist_nodes(
+        triage=tool_generator,
+        knowledge=Generator("k"),
+        billing=Generator("b"),
+        task_executor=tool_executor,
+    )
+    graph = build_orchestration_graph(
+        router,
+        analyzer=analyzer,
+        planning_service=TrackingPlanningService(FakePlanner()),
+        conversational_generator=Generator("conversation"),
+        specialists=specialists,
+        dag_scheduler=unused_dag_scheduler(),
+    )
+
+    result = await graph.ainvoke(
+        create_internal_graph_input(
+            user_context=trusted_context,
+            messages=[user_message],
+        )
+    )
+
+    assert result.disposition == mode
+    assert len(tool_executor.calls) == 1
+    assert tool_executor.calls[0].specialist == "triage"
+    assert "769a2504-7c6c-5950-88f9-6382cfeafd12" in result.state["messages"][-1].content
+    assert "[ticket:769a2504-7c6c-5950-88f9-6382cfeafd12]" in result.state["messages"][-1].content
     assert set(result.state) == {"messages", "user_context", "active_agent", "approval_status"}
 
 

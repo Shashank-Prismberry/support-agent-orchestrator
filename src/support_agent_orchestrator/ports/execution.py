@@ -79,3 +79,15 @@ class SpecialistTaskExecutor(Protocol):
     """Provider-independent async port for executing a single specialist task."""
 
     async def execute(self, request: SpecialistTaskRequest) -> TaskResult: ...
+
+
+@runtime_checkable
+class SpecialistToolDecisionExecutor(Protocol):
+    """Provider-independent boundary for executing one generated MCP tool decision."""
+
+    async def execute_tool_decision(
+        self,
+        request: SpecialistTaskRequest,
+        tool_name: str,
+        arguments: dict[str, object],
+    ) -> TaskResult: ...

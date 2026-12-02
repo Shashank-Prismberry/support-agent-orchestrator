@@ -1,9 +1,9 @@
 # Project Progress — Support Agent Orchestrator
 
-**Last updated:** 2026-11-30
-**Overall status:** AGT-1.1 and AGT-1.2 complete; AGT-2.1 not started
+**Last updated:** 2026-12-02
+**Overall status:** AGT-1.1 and AGT-1.2 complete; AGT-2.1 partially implemented (MCP tool wiring done, RAG retrieval not implemented)
 **Current official deliverable:** AGT-2.1 — RAG & MCP Tool Wiring
-**Architecture direction:** Conversational/Quick/Context/Deep workflow orchestration approved as a proposed project direction. ORCH-P1, ORCH-P2, ORCH-P3, and ORCH-P4 are implemented and verified. P4 changes are locally verified and uncommitted.
+**Architecture direction:** Conversational/Quick/Context/Deep workflow orchestration approved as a proposed project direction. ORCH-P1 through ORCH-P4 are implemented, verified and merged (`30deca9`). Production LLM, MCP and authenticated-ingress integration is implemented and verified against deterministic fakes; it is present in the working tree and not yet committed.
 
 ## Decisions established
 
@@ -76,13 +76,20 @@
   - P3.5.1 — Added scheduler dependency resolution and concurrency boundary tests (`tests/unit/test_scheduler.py`): diamond DAGs with partial, simultaneous, and sequential failure combinations using deterministic `asyncio.Event` synchronization.
   - P3.5.2 — Added worker cancellation and end-to-end partial failure tests (`tests/unit/test_scheduler.py`, `tests/unit/test_specialist_workflow.py`): worker cancellation isolation with independent branch continuation and LangGraph partial-failure verification.
   - Verification & Audit — Comprehensive audit verdict: PASS with zero confirmed defects. Full unit test suite: 537 passed in 1.29s; Ruff check and formatting clean across all 64 files.
-- Proposed ORCH-P4 — Aggregation and Reliability completed separately from the official AGT deliverables (implementation complete locally; uncommitted):
+- Proposed ORCH-P4 — Aggregation and Reliability completed separately from the official AGT deliverables (merged in `30deca9`):
   - P4.1 — Added aggregation domain contracts (`domain/aggregation.py`): strict immutable models (`AggregatedExecutionOutcome`, `TaskOutcomeSummary`, `AggregatedEvidence`, `ExecutionDisposition`), invariant status validation, and evidence provenance tracking.
   - P4.2 — Added provider-independent aggregation port and deterministic application service (`ports/aggregation.py`, `application/aggregation.py`): `ResultAggregator` protocol, `AggregatorInput`, non-terminal execution rejection, plan ordering preservation, and programmatic disposition calculation (`completed`, `partial_failure`, `failed`, `cancelled`).
   - P4.3 — Integrated aggregation into LangGraph central workflow (`graph/workflow.py`, `domain/planning.py`, `application/response_synthesis.py`): keyword-only injected `ResultAggregator` and `ResponseSynthesizer` in `build_orchestration_graph`, `_aggregator_node`, rewired topology (`dag_executor -> aggregator -> END`), appended final customer `AIMessage`, and extended `WorkflowResult` with `aggregated_outcome` while preserving 4-field public `AgentState`.
   - P4.4 — Added citation validation and truthfulness safeguards (`application/response_synthesis.py`): structured citation marker validation against verified evidence sets, rejection of fabricated citations with fallback, preservation of multi-task provenance, and rejection of false-success completion claims on partial/failed executions.
   - P4.5 — Added multi-branch DAG reliability and end-to-end regression audit (`tests/unit/test_specialist_workflow.py`, `tests/unit/test_response_synthesis.py`): full-success diamond DAG, cascading failure diamond DAG, adversarial citation injection, and comprehensive invariant validation.
-  - Verification Snapshot — Complete unit test suite: 607 passed; focused P4 reliability suites: 176 passed; Ruff check and formatting clean across all 71 files. Note: P4 changes are verified locally and have not yet been committed.
+  - Verification Snapshot (historical, at completion) — Complete unit test suite: 607 passed; focused P4 reliability suites: 176 passed; Ruff check and formatting clean across all 71 files. ORCH-P4 has since been merged in `30deca9`.
+- Production LLM, MCP and authenticated-ingress integration (working tree, uncommitted):
+  - Composition root — `graph/production.py` constructs exactly one shared `BaseChatModel` through `ChatModelFactory` and wires six LangChain structured-output adapters (Request Analyzer, Supervisor Router, Execution Planner, three Specialist Generators, Conversational Generator, Response Synthesizer). `production_orchestration_lifespan` starts the MCP client, discovers tools and yields the graph.
+  - Adapters — `LangChainRequestAnalyzer`, `LangChainSupervisorRouter` and `LangChainExecutionPlanner` use `with_structured_output(<wire model>)`; `LangChainSpecialistGenerator`, `LangChainConversationalGenerator` and the synthesis generator use `method="json_schema", include_raw=False`. Every component calls `ainvoke()`.
+  - MCP — `ProductionMCPClient` (FastMCP stdio) with discovery, canonical-tool filtering, per-request JWT forwarding through `_meta={"authorization": "Bearer <JWT>"}`, application-owned error translation and sanitized failures. `SpecialistTaskDispatcher` keeps the specialist allowlists, rejects forbidden arguments, validates against the domain contract and enforces the refund gate.
+  - Ingress — `ports/identity.py` (`IdentityResolver`) and `application/ingress.py` (`AuthenticatedRequestService`, `extract_bearer_token`, `identity_context_from_auth_me`, `RequestGraphInvoker`) implement Bearer extraction → identity resolution → trusted graph input → ContextVar binding → `ainvoke` → reset in `finally`. No HTTP transport and no live `/auth/me` client exists.
+  - Boundaries — canonical tool schemas moved to `domain/tool_contract.py`; MCP errors and the `MCPToolClient` protocol to `ports/mcp.py`; `SupervisorRoutingError` to `ports/routing.py`. Application code no longer imports infrastructure adapters or `mock_mcp`; `tests/unit/test_architecture_boundaries.py` enforces the direction with AST checks.
+  - Verification — 881 unit tests passed with 1 live MCP stdio smoke test deselected; 900 tests collected overall; Ruff check and format clean; `compileall` clean. All external calls are deterministic fakes: nothing was verified against live Groq, Backend, MCP or RAG.
 - Task 2.1 — Added environment-backed PostgreSQL settings, an async engine/session lifecycle, and an isolated Alembic environment for the Agent schema. The original database-name assumption was `support_ai_db`; it is superseded by the approved separate database `orchestrator_db`. Added configuration, engine/session, and migration-policy tests. At Task 2.1 completion no database adapter or migration revision was included; the following Task 2.2 added those.
 - Task 2.2 — Added the SQLAlchemy Core acceptance tables, the `orchestrator` migration revision, and a PostgreSQL implementation of `AtomicRequestAcceptor` with scoped uniqueness and conflict-safe insertion. Historical verification skipped integration tests before a live test URL was configured. The migration is now applied at `20261126_01`; see the closeout record below for current verification.
 - Task 2.2 review correction — Request acceptance now acquires a PostgreSQL transaction-scoped advisory lock for the trusted `(org_id, user_id, conversation_id)` scope, resolves idempotency before checking active executions, and returns `conversation_busy` for a new request when the conversation is active. The existing global message identity is not a per-conversation chronological sequence; per-conversation ordering is deferred to the Session Memory phase. PostgreSQL concurrency behavior requires the integration suite and is not established by unit tests.
@@ -91,7 +98,9 @@
 - Closeout verification — Applied `20261126_01`; read-only checks confirmed the three acceptance tables and `orchestrator.alembic_version` exist in `orchestrator`, the recorded revision is correct, the schema owner is `orchestrator_user`, and no acceptance/Alembic tables exist in `public`. `support_ai_db` was not connected to or queried. The focused PostgreSQL suite passed 18 tests; the full suite passed 349 tests. Ruff checks and formatting passed for Orchestrator source, tests, and migrations. `uv lock --check` passed.
 - Local environment — Runtime and migration settings load the ignored root `.env` through Pydantic Settings. Pytest loads it before integration modules inspect `os.environ`, without overriding exported shell variables. The file is mode `600`; templates contain placeholders only.
 
-Historical test counts differ across progress snapshots and completion summaries. Preserve the detailed completion evidence in the relevant task/review history; do not treat the counts below as a fresh test run.
+Historical test counts differ across progress snapshots and completion summaries. Preserve the detailed completion evidence in the relevant task/review history; do not treat those counts as a fresh test run.
+
+**Latest verified snapshot (2026-12-02, this working tree):** `pytest tests/unit -k "not test_real_stdio_smoke_against_mcp_server"` → **881 passed, 1 deselected**; `pytest tests --collect-only` → **900 tests collected**; `ruff check src tests migrations` → clean; `ruff format --check src tests migrations` → 104 files formatted; `python -m compileall src tests` → exit 0. These counts cover deterministic fakes only. The PostgreSQL integration suite was not re-run for this documentation pass; its last recorded run was 18 passed.
 
 ## Official deliverables
 
@@ -99,7 +108,7 @@ Historical test counts differ across progress snapshots and completion summaries
 |---|---|---|
 | AGT-1.1 | LangGraph State & Supervisor Node | Complete |
 | AGT-1.2 | Specialized Sub-Agent Nodes | Complete |
-| AGT-2.1 | RAG & MCP Tool Wiring | Not started |
+| AGT-2.1 | RAG & MCP Tool Wiring | In progress — MCP tool wiring implemented; RAG retrieval not implemented |
 | AGT-3.1 | Human-in-the-Loop (HITL) Refund Gate | Not started |
 | AGT-3.2 | Graceful RBAC Refusal Handling | Not started |
 | AGT-4.1 | Adversarial Red-Teaming Suite | Not started |
@@ -114,12 +123,14 @@ These are temporary planning labels, not official AGT task IDs. Team ownership/I
 | ORCH-P1 | Request Analyzer and Conversational/Quick/Context/Deep routing | Complete |
 | ORCH-P2 | Deep Planner and plan/DAG validation | Complete |
 | ORCH-P3 | Execution state, scheduler and specialist task interface | Complete |
-| ORCH-P4 | Aggregation, partial failures and reliability | Complete (Verified locally, uncommitted) |
+| ORCH-P4 | Aggregation, partial failures and reliability | Complete (merged in `30deca9`) |
 
 ## Not yet confirmed / not done
 
-- Live integration with Backend, MCP or RAG.
-- AGT-2.1 adapters and capability registration.
+- Live Groq verification of the six adapters through the production graph.
+- Live Backend `/auth/me` verification of the authenticated ingress service.
+- Live combined LLM + MCP + Backend execution.
+- RAG adapter, RAG authentication/context propagation, and capability registration for `retrieve_kb`.
 - Formal team assignment/IDs for ORCH-P1–P4.
 - Analyzer quality evaluation against the approved four-mode classification rules.
 - Final RAG authentication/context propagation details with RAG owner.
@@ -136,11 +147,11 @@ Do not mark work complete unless actually implemented and verified.
 
 ## Immediate next steps
 
-1. Confirm remaining team-owned decisions: capability allowlists, RAG context propagation, MCP transport/error behavior, formal ORCH task ownership and classification rubric.
-2. Finalize AGT-2.1 implementation design and dependencies.
-3. Implement AGT-2.1 capability contracts/adapters using only defined operations; do not expand it into the complete persistence or memory system.
+1. Verify the production graph against live Groq (all six adapters) and the ingress service against live Backend `/auth/me`; both are fakes-only today.
+2. Confirm remaining team-owned decisions: RAG context propagation, confirmation that the implemented MCP transport/error behavior matches the served contract, the cross-repository discrepancies recorded in `docs/PROJECT_HANDOFF.md` §G.1, formal ORCH task ownership and the classification rubric.
+3. Finish AGT-2.1 by implementing the external RAG adapter behind the existing `KnowledgeRetriever` port; do not expand it into the complete persistence or memory system.
 4. Establish the approved PostgreSQL checkpointing and durable recovery foundation before AGT-3.1 depends on HITL interruption/resumption.
-5. Review and commit completed ORCH-P4 implementation; ORCH-P1 through ORCH-P4 are complete, and these proposed workstreams are not mandatory prerequisites for AGT-3.1.
+5. Review and commit the production-integration working tree described above; ORCH-P1 through ORCH-P4 are already merged in `30deca9`, and these proposed workstreams are not mandatory prerequisites for AGT-3.1.
 
 ## Update rule
 
