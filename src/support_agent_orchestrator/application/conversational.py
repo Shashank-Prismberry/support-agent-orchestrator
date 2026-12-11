@@ -1,7 +1,11 @@
 """Lightweight conversational response path without specialist routing."""
 
+from collections.abc import Sequence
+
 from langchain_core.messages import AIMessage, HumanMessage
 
+from support_agent_orchestrator.application.prompts import format_account_preferences_context
+from support_agent_orchestrator.domain.account_memory import AccountPreference
 from support_agent_orchestrator.domain.state import sanitize_messages
 from support_agent_orchestrator.ports.agents import AgentResponseGenerator, GenerationRequest
 from support_agent_orchestrator.ports.routing import RoutingMessage
@@ -23,6 +27,8 @@ class ConversationalResponseError(RuntimeError):
 async def generate_conversational_response(
     generator: AgentResponseGenerator,
     current_request: str,
+    *,
+    account_preferences: Sequence[AccountPreference] = (),
 ) -> AIMessage:
     """Generate a conversational reply from only sanitized current-request text."""
 
@@ -30,6 +36,7 @@ async def generate_conversational_response(
     request = GenerationRequest(
         system_instruction=CONVERSATIONAL_INSTRUCTION,
         messages=(RoutingMessage(role="human", content=sanitized_message.content),),
+        presentation_context=format_account_preferences_context(account_preferences),
     )
 
     try:

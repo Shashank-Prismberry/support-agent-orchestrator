@@ -91,6 +91,7 @@ async def test_production_lifespan_opens_reuses_and_closes_mcp_client() -> None:
     async with production_orchestration_lifespan(
         chat_model=fake_model,  # type: ignore[arg-type]
         mcp_client=mcp,  # type: ignore[arg-type]
+        enable_checkpointing=False,
     ) as graph:
         assert isinstance(graph, OrchestrationGraph)
         assert mcp.enter_count == 1
@@ -104,6 +105,7 @@ async def test_production_lifespan_opens_reuses_and_closes_mcp_client() -> None:
     async with production_orchestration_lifespan(
         chat_model=fake_model,  # type: ignore[arg-type]
         mcp_client=mcp,  # type: ignore[arg-type]
+        enable_checkpointing=False,
     ):
         assert mcp.enter_count == 2
     assert mcp.exit_count == 2
@@ -116,6 +118,7 @@ async def test_production_lifespan_propagates_startup_and_shutdown_errors() -> N
         async with production_orchestration_lifespan(
             chat_model=_FakeChatModel(),  # type: ignore[arg-type]
             mcp_client=failing_start,  # type: ignore[arg-type]
+            enable_checkpointing=False,
         ):
             pass
 
@@ -124,6 +127,78 @@ async def test_production_lifespan_propagates_startup_and_shutdown_errors() -> N
         async with production_orchestration_lifespan(
             chat_model=_FakeChatModel(),  # type: ignore[arg-type]
             mcp_client=failing_close,  # type: ignore[arg-type]
+            enable_checkpointing=False,
         ):
             pass
     assert failing_close.exit_count == 1
+
+
+async def test_build_production_request_service_wires_session_orchestration() -> None:
+    """build_production_request_service wires Postgres acceptance, memory repo, and ingress."""
+    from uuid import UUID
+
+    from support_agent_orchestrator.application.context_assembly import ContextAssemblyService
+    from support_agent_orchestrator.application.ingress import AuthenticatedRequestService
+    from support_agent_orchestrator.application.session_orchestration import (
+        SessionOrchestrationService,
+        SessionTurnResult,
+    )
+    from support_agent_orchestrator.domain.context import TrustedUserContext
+    from support_agent_orchestrator.graph.production import build_production_request_service
+    from support_agent_orchestrator.infrastructure.memory import PostgresSessionMemoryRepository
+
+    class _FakeIdentityResolver:
+        async def resolve(self, token: str) -> TrustedUserContext:
+            return TrustedUserContext(
+                id=UUID("bbbbbbb1-1111-1111-1111-111111111111"),
+                email="bob@orga.com",
+                full_name="Bob Agent",
+                org_id=UUID("11111111-1111-1111-1111-111111111111"),
+                customer_id=None,
+                role="Support_Agent",
+                permissions=("ticket.read:org",),
+                authorized_kb_tiers=("public",),
+            )
+
+    class _FakeGraph:
+        async def ainvoke(self, graph_input: object) -> object:
+            raise AssertionError("Not called directly")
+
+    svc = build_production_request_service(
+        identity_resolver=_FakeIdentityResolver(),
+        graph=_FakeGraph(),  # type: ignore[arg-type]
+        session_factory=object(),  # type: ignore[arg-type]
+    )
+    assert isinstance(svc, AuthenticatedRequestService)
+    assert isinstance(svc._session_orchestrator, SessionOrchestrationService)
+    assert isinstance(svc._session_orchestrator._memory, PostgresSessionMemoryRepository)
+    assert isinstance(svc._session_orchestrator._context_assembler, ContextAssemblyService)
+    assert svc._session_orchestrator._context_assembler._memory is svc._session_orchestrator._memory
+    assert isinstance(svc._session_orchestrator._context_assembler, ContextAssemblyService)
+    assert (
+        svc._session_orchestrator._context_assembler._memory is svc._session_orchestrator._memory
+    )
+
+    recorded: list[tuple[str, str, str]] = []
+
+    async def _fake_handle_turn(
+        *,
+        user_context: TrustedUserContext,
+        auth_token: str,
+        conversation_id: str,
+        request_id: str,
+        message_text: str,
+    ) -> SessionTurnResult:
+        recorded.append((conversation_id, request_id, message_text))
+        return SessionTurnResult(outcome="executed", response_text="OK")
+
+    svc._session_orchestrator.handle_turn = _fake_handle_turn  # type: ignore[method-assign]
+    res = await svc.handle_session_turn(
+        authorization="Bearer synthetic-jwt",
+        conversation_id="conv-1",
+        request_id="req-1",
+        message_text="Hello",
+    )
+    assert isinstance(res, SessionTurnResult)
+    assert res.outcome == "executed"
+    assert recorded == [("conv-1", "req-1", "Hello")]

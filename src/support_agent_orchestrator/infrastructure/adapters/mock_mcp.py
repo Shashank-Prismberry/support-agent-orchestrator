@@ -17,7 +17,6 @@ from typing import Any, Final
 
 from support_agent_orchestrator.domain.tool_contract import (
     CANONICAL_TOOL_DEFINITIONS,
-    CanonicalToolDefinition,
 )
 from support_agent_orchestrator.domain.tool_contract import (
     CANONICAL_TOOL_NAMES as CANONICAL_TOOL_NAMES,
@@ -79,8 +78,10 @@ class MockMCPClient:
     - Deterministic execution of the 6 canonical tools and contract error responses.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, require_internal_service_key: str | None = None) -> None:
         self._tools = CANONICAL_TOOL_DEFINITIONS
+        self._require_internal_service_key = require_internal_service_key
+        self._idempotency_store: dict[str, dict[str, Any]] = {}
 
     async def __aenter__(self) -> MockMCPClient:
         return self
@@ -93,9 +94,19 @@ class MockMCPClient:
     ) -> None:
         pass
 
-    async def list_tools(self) -> list[CanonicalToolDefinition]:
-        """Discover tools exposed by the mock MCP server."""
-        return list(self._tools.values())
+    async def list_tools(self) -> list[Any]:
+        """Discover tools exposed by the mock MCP server (including probes)."""
+        from types import SimpleNamespace
+
+        probe_tools = [
+            SimpleNamespace(
+                name=probe_name,
+                description="Non-business health probe",
+                parameters={"type": "object", "properties": {}, "additionalProperties": False},
+            )
+            for probe_name in ("check_health", "check_liveness", "check_readiness")
+        ]
+        return [*self._tools.values(), *probe_tools]
 
     async def call_tool(
         self,
@@ -105,7 +116,7 @@ class MockMCPClient:
         raise_on_error: bool = False,
         meta: dict[str, Any] | None = None,
     ) -> MockCallToolResult:
-        """Invoke a tool deterministically with per-call metadata authentication."""
+        """Invoke a tool deterministically with per-call v4.1 context/meta authentication."""
         args = arguments or {}
 
         # 1. Validate tool exists
@@ -119,17 +130,31 @@ class MockMCPClient:
                 is_error=True,
             )
 
-        # 2. Extract and authenticate request-scoped token from meta
+        # 2. Extract and authenticate request-scoped v4.1 context or legacy token from meta
         auth_error = self._authenticate_meta(name, meta)
         if auth_error is not None:
             return self._build_result(auth_error, is_error=True)
 
-        # 3. Check for explicit error triggers passed in arguments
+        # 3. Check idempotency replay for mutating tools
+        idemp_key = (
+            str(args.get("idempotency_key")).strip()
+            if args.get("idempotency_key")
+            else (
+                str(meta.get("idempotency_key")).strip()
+                if isinstance(meta, dict) and meta.get("idempotency_key")
+                else None
+            )
+        )
+        cache_key = f"{name}:{idemp_key}" if idemp_key else None
+        if cache_key and cache_key in self._idempotency_store:
+            return self._build_result(self._idempotency_store[cache_key], is_error=False)
+
+        # 4. Check for explicit error triggers passed in arguments
         explicit_error = self._check_explicit_error_triggers(args)
         if explicit_error is not None:
             return self._build_result(explicit_error, is_error=True)
 
-        # 4. Dispatch to tool-specific deterministic handler
+        # 5. Dispatch to tool-specific deterministic handler
         handler = getattr(self, f"_handle_{name}", None)
         if handler is None:
             return self._build_result(
@@ -139,6 +164,19 @@ class MockMCPClient:
 
         response_envelope = handler(args, meta)
         is_error = not response_envelope.get("success", False)
+        if (
+            cache_key
+            and not is_error
+            and name
+            in {
+                "create_ticket",
+                "update_ticket_status",
+                "add_internal_note",
+                "add_ticket_message",
+                "issue_refund",
+            }
+        ):
+            self._idempotency_store[cache_key] = response_envelope
         return self._build_result(response_envelope, is_error=is_error)
 
     def _authenticate_meta(
@@ -146,19 +184,56 @@ class MockMCPClient:
         tool_name: str,
         meta: dict[str, Any] | None,
     ) -> dict[str, Any] | None:
-        """Verify request-scoped metadata without storing the token in instance state."""
+        """Verify request-scoped v4.1 context + service key (no credential persistence)."""
         if not meta or not isinstance(meta, dict):
             return error_response(
                 "UNAUTHORIZED",
-                "A verified Bearer session token via MCP _meta is required.",
+                "Authenticated v4.1 caller context or session token is required.",
                 details={"error_type": "MissingMetadata"},
             )
+
+        if self._require_internal_service_key is not None:
+            if meta.get("internal_service_key") != self._require_internal_service_key:
+                return error_response(
+                    "UNAUTHORIZED",
+                    "Invalid or missing internal service key.",
+                    details={"error_type": "InvalidServiceKey"},
+                )
+
+        # Preferred v4.1 path: zero-JWT trusted context in meta["context"]
+        ctx_payload = meta.get("context")
+        if isinstance(ctx_payload, dict):
+            perms = list(ctx_payload.get("permissions") or [])
+            if "*" in perms:
+                return None
+            required_map = {
+                "get_ticket_details": {"ticket.read:org", "ticket.read:own"},
+                "search_tickets": {"ticket.read:org", "ticket.read:own"},
+                "create_ticket": {"ticket.write:org", "ticket.write:own"},
+                "update_ticket_status": {
+                    "ticket.status:update",
+                    "ticket.read:own",
+                    "ticket.write:own",
+                },
+                "get_internal_notes": {"ticket.note:read"},
+                "add_internal_note": {"ticket.note:write"},
+                "add_ticket_message": {"ticket.write:org", "ticket.write:own"},
+                "issue_refund": {"refund.issue"},
+            }
+            needed = required_map.get(tool_name, set())
+            if needed and not needed.intersection(perms):
+                return error_response(
+                    "FORBIDDEN",
+                    f"Permission denied for '{tool_name}'.",
+                    details={"error_type": "PermissionDenied", "tool": tool_name},
+                )
+            return None
 
         raw_auth = meta.get("authorization") or meta.get("Authorization")
         if not raw_auth or not isinstance(raw_auth, str):
             return error_response(
                 "UNAUTHORIZED",
-                "A verified Bearer session token via MCP _meta is required.",
+                "A verified caller context via MCP _meta is required.",
                 details={"error_type": "MissingAuthorizationHeader"},
             )
 
@@ -490,6 +565,54 @@ class MockMCPClient:
                 "note_id": "note-9901",
                 "note": str_note,
                 "created_at": "2026-11-30T16:10:00Z",
+            }
+        )
+
+    def _handle_get_internal_notes(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        ticket_id = args.get("ticket_id")
+        if not ticket_id or not str(ticket_id).strip():
+            return error_response("VALIDATION_ERROR", "Field 'ticket_id' is required.")
+        str_id = str(ticket_id).strip()
+        if str_id in ("NOT_FOUND", "non-existent", "99999"):
+            return error_response("NOT_FOUND", f"Ticket with ID '{str_id}' not found.")
+        return success_response(
+            [
+                {
+                    "id": "note-9901",
+                    "ticket_id": str_id,
+                    "author_id": "bbbbbbb1-1111-1111-1111-111111111111",
+                    "note": "Checked account billing logs.",
+                    "created_at": "2026-11-30T16:10:00Z",
+                }
+            ]
+        )
+
+    def _handle_add_ticket_message(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        ticket_id = args.get("ticket_id")
+        body = args.get("body")
+        if not ticket_id or not str(ticket_id).strip():
+            return error_response("VALIDATION_ERROR", "Field 'ticket_id' is required.")
+        if not body or not str(body).strip():
+            return error_response("VALIDATION_ERROR", "Field 'body' is required.")
+        str_id = str(ticket_id).strip()
+        if str_id in ("NOT_FOUND", "non-existent", "99999"):
+            return error_response("NOT_FOUND", f"Ticket with ID '{str_id}' not found.")
+        sender_type = str(args.get("sender_type") or "ai_agent").strip().lower()
+        return success_response(
+            {
+                "id": f"msg-{len(self._idempotency_store) + 1}",
+                "ticket_id": str_id,
+                "sender_type": sender_type,
+                "body": str(body).strip(),
+                "created_at": "2026-11-30T16:12:00Z",
             }
         )
 

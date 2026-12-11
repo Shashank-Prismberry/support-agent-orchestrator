@@ -31,8 +31,21 @@ session_messages = Table(
     Column("org_id", Uuid(as_uuid=True), nullable=False),
     Column("user_id", Uuid(as_uuid=True), nullable=False),
     Column("conversation_id", String(200), nullable=False),
+    Column("role", String(16), nullable=False, server_default="human"),
+    Column("execution_id", Uuid(as_uuid=True), nullable=True),
     Column("content", Text, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    CheckConstraint("role IN ('human', 'ai')", name="ck_session_messages_role"),
+    ForeignKeyConstraint(
+        ["execution_id", "org_id", "user_id", "conversation_id"],
+        [
+            f"{AGENT_SCHEMA}.executions.execution_id",
+            f"{AGENT_SCHEMA}.executions.org_id",
+            f"{AGENT_SCHEMA}.executions.user_id",
+            f"{AGENT_SCHEMA}.executions.conversation_id",
+        ],
+        name="fk_session_messages_execution_scope",
+    ),
     UniqueConstraint(
         "message_order",
         name="uq_session_messages_message_order",
@@ -57,7 +70,10 @@ executions = Table(
     Column("conversation_id", String(200), nullable=False),
     Column("status", String(32), nullable=False, server_default="accepted"),
     Column("dispatch_eligible", Boolean, nullable=False, server_default="true"),
+    Column("lease_owner", String(128), nullable=True),
+    Column("lease_expires_at", DateTime(timezone=True), nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint(
         "status IN ('accepted', 'running', 'waiting_for_approval', 'completed', "
         "'failed', 'cancellation_requested', 'cancelled')",

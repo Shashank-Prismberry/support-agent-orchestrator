@@ -1,0 +1,361 @@
+"""FastAPI HTTP transport for support-agent-orchestrator."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Any
+from uuid import UUID, uuid4
+
+from fastapi import FastAPI, Header, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from sqlalchemy import text
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from support_agent_orchestrator.application.acceptance import RequestAcceptanceConflictError
+from support_agent_orchestrator.application.ingress import (
+    AuthenticatedRequestService,
+    AuthenticationRequiredError,
+    IdentityResolutionError,
+)
+from support_agent_orchestrator.application.session_orchestration import (
+    DuplicateExecutionNotReplayableError,
+    RefundApprovalAuthorizationError,
+    RefundApprovalDecisionError,
+    SessionTurnResult,
+    SessionTurnStatusResult,
+)
+from support_agent_orchestrator.config.settings import Settings
+from support_agent_orchestrator.graph.production import (
+    build_production_request_service,
+    production_orchestration_lifespan,
+)
+from support_agent_orchestrator.infrastructure.adapters.backend_client import (
+    BackendAuthorizationError,
+    BackendNotFoundError,
+    BackendUnavailableError,
+    BackendValidationError,
+    HttpIdentityResolver,
+    HttpRefundApprovalClient,
+    create_backend_http_client,
+)
+from support_agent_orchestrator.infrastructure.database import (
+    create_database_engine,
+    create_session_factory,
+    dispose_database_engine,
+)
+from support_agent_orchestrator.ports.memory import (
+    ExecutionTransitionError,
+    StaleLeaseError,
+)
+
+from .schemas import (
+    ErrorBody,
+    ErrorEnvelope,
+    ExecutionStatusResponse,
+    HealthResponse,
+    PendingApprovalSummary,
+    RefundDecisionRequest,
+    SessionTurnRequest,
+    SessionTurnResponse,
+)
+
+logger = logging.getLogger(__name__)
+
+ReadinessCheck = Callable[[], Awaitable[bool]]
+_SAFE_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_HTTP_ERROR_CODES: dict[int, str] = {
+    400: "VALIDATION_ERROR",
+    401: "UNAUTHORIZED",
+    403: "FORBIDDEN",
+    404: "NOT_FOUND",
+    405: "METHOD_NOT_ALLOWED",
+    409: "CONFLICT",
+    422: "VALIDATION_ERROR",
+    503: "SERVICE_UNAVAILABLE",
+}
+
+
+def _error_response(
+    status_code: int,
+    code: str,
+    message: str,
+    *,
+    details: Any = None,
+) -> JSONResponse:
+    envelope = ErrorEnvelope(error=ErrorBody(code=code, message=message, details=details))
+    return JSONResponse(status_code=status_code, content=envelope.model_dump())
+
+
+def _to_turn_response(result: SessionTurnResult) -> SessionTurnResponse:
+    pending: PendingApprovalSummary | None = None
+    if (
+        result.workflow_result is not None
+        and result.workflow_result.interrupt_payload is not None
+        and result.outcome == "waiting_for_approval"
+    ):
+        payload = result.workflow_result.interrupt_payload
+        if all(k in payload for k in ("invoice_id", "amount", "reason", "idempotency_key")):
+            pending = PendingApprovalSummary(
+                invoice_id=str(payload["invoice_id"]),
+                amount=str(payload["amount"]),
+                reason=str(payload["reason"]),
+                idempotency_key=str(payload["idempotency_key"]),
+            )
+    return SessionTurnResponse(
+        outcome=result.outcome,
+        execution_id=result.execution_id,
+        response_text=result.response_text,
+        disposition=result.disposition,
+        pending_approval=pending,
+    )
+
+
+def create_app(
+    *,
+    request_service: AuthenticatedRequestService | None = None,
+    checkpointer: Any = None,
+    readiness_check: ReadinessCheck | None = None,
+    settings: Settings | None = None,
+    setup_checkpointer: bool = True,
+) -> FastAPI:
+    """Construct the Orchestrator FastAPI app with explicit production or test dependencies."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        if request_service is not None:
+            app.state.request_service = request_service
+            app.state.checkpointer = checkpointer
+            app.state.readiness_check = readiness_check
+            yield
+            return
+
+        resolved_settings = settings or Settings()  # type: ignore[call-arg]
+        engine = create_database_engine(resolved_settings)
+        session_factory = create_session_factory(engine)
+        http_client = create_backend_http_client(resolved_settings)
+
+        async def _db_ready() -> bool:
+            try:
+                async with engine.connect() as conn:
+                    await conn.execute(text("SELECT 1"))
+                return True
+            except Exception:
+                return False
+
+        async with AsyncExitStack() as stack:
+            graph = await stack.enter_async_context(
+                production_orchestration_lifespan(
+                    settings=resolved_settings,
+                    setup_checkpointer=setup_checkpointer,
+                )
+            )
+            svc = build_production_request_service(
+                identity_resolver=HttpIdentityResolver(http_client),
+                settings=resolved_settings,
+                graph=graph,
+                session_factory=session_factory,
+                approval_client=HttpRefundApprovalClient(http_client),
+            )
+            ckpt = getattr(graph._graph, "checkpointer", None)
+            app.state.request_service = svc
+            app.state.checkpointer = ckpt
+
+            async def _dependencies_ready() -> bool:
+                if getattr(app.state, "request_service", None) is None:
+                    return False
+                if not await _db_ready():
+                    return False
+                pool = getattr(ckpt, "conn", None)
+                if pool is not None:
+                    try:
+                        async with pool.connection() as pg_conn:
+                            await pg_conn.execute("SELECT 1")
+                    except Exception:
+                        return False
+                return True
+
+            app.state.readiness_check = readiness_check or _dependencies_ready
+            try:
+                yield
+            finally:
+                await http_client.aclose()
+                await dispose_database_engine(engine)
+
+    app = FastAPI(
+        title="Support Agent Orchestrator",
+        version="0.1.0",
+        lifespan=lifespan,
+    )
+
+    @app.middleware("http")
+    async def request_correlation_middleware(request: Request, call_next: Any) -> Any:
+        raw_id = request.headers.get("X-Request-ID")
+        correlation_id = (
+            raw_id
+            if raw_id is not None and _SAFE_REQUEST_ID_RE.fullmatch(raw_id) is not None
+            else str(uuid4())
+        )
+        request.state.correlation_id = correlation_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = correlation_id
+        return response
+
+    @app.exception_handler(AuthenticationRequiredError)
+    async def _auth_required_handler(_: Request, exc: AuthenticationRequiredError) -> JSONResponse:
+        return _error_response(401, "UNAUTHORIZED", str(exc))
+
+    @app.exception_handler(IdentityResolutionError)
+    async def _identity_err_handler(_: Request, exc: IdentityResolutionError) -> JSONResponse:
+        return _error_response(401, "UNAUTHORIZED", str(exc))
+
+    @app.exception_handler(RefundApprovalAuthorizationError)
+    async def _approval_forbidden_handler(
+        _: Request, exc: RefundApprovalAuthorizationError
+    ) -> JSONResponse:
+        return _error_response(403, "FORBIDDEN", str(exc))
+
+    @app.exception_handler(BackendAuthorizationError)
+    async def _forbidden_handler(_: Request, exc: BackendAuthorizationError) -> JSONResponse:
+        return _error_response(403, "FORBIDDEN", str(exc))
+
+    @app.exception_handler(BackendNotFoundError)
+    async def _not_found_handler(_: Request, exc: BackendNotFoundError) -> JSONResponse:
+        return _error_response(404, "NOT_FOUND", str(exc))
+
+    @app.exception_handler(BackendUnavailableError)
+    async def _unavailable_handler(_: Request, exc: BackendUnavailableError) -> JSONResponse:
+        return _error_response(503, "SERVICE_UNAVAILABLE", str(exc))
+
+    @app.exception_handler(RequestAcceptanceConflictError)
+    async def _conflict_handler(_: Request, exc: RequestAcceptanceConflictError) -> JSONResponse:
+        return _error_response(409, "CONFLICT", str(exc))
+
+    @app.exception_handler(DuplicateExecutionNotReplayableError)
+    async def _dup_conflict_handler(
+        _: Request, exc: DuplicateExecutionNotReplayableError
+    ) -> JSONResponse:
+        return _error_response(409, "CONFLICT", str(exc))
+
+    @app.exception_handler(StaleLeaseError)
+    async def _stale_lease_handler(_: Request, exc: StaleLeaseError) -> JSONResponse:
+        return _error_response(409, "CONFLICT", str(exc))
+
+    @app.exception_handler(ExecutionTransitionError)
+    async def _transition_handler(_: Request, exc: ExecutionTransitionError) -> JSONResponse:
+        return _error_response(409, "CONFLICT", str(exc))
+
+    @app.exception_handler(BackendValidationError)
+    async def _backend_val_handler(_: Request, exc: BackendValidationError) -> JSONResponse:
+        return _error_response(422, "VALIDATION_ERROR", str(exc))
+
+    @app.exception_handler(RefundApprovalDecisionError)
+    async def _decision_val_handler(_: Request, exc: RefundApprovalDecisionError) -> JSONResponse:
+        return _error_response(422, "VALIDATION_ERROR", str(exc))
+
+    @app.exception_handler(RequestValidationError)
+    async def _request_validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
+        sanitized = [
+            {
+                "loc": list(err.get("loc", ())),
+                "msg": str(err.get("msg", "Invalid input")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in exc.errors()
+        ]
+        return _error_response(
+            422,
+            "VALIDATION_ERROR",
+            "Request validation failed",
+            details=sanitized,
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_exception_handler(_: Request, exc: StarletteHTTPException) -> JSONResponse:
+        code = _HTTP_ERROR_CODES.get(exc.status_code, "HTTP_ERROR")
+        message = exc.detail if isinstance(exc.detail, str) else "Request failed"
+        return _error_response(exc.status_code, code, message)
+
+    @app.exception_handler(Exception)
+    async def _unhandled_handler(request: Request, exc: Exception) -> JSONResponse:
+        correlation_id = getattr(request.state, "correlation_id", "-")
+        logger.warning("Unhandled API error (%s) request_id=%s", type(exc).__name__, correlation_id)
+        return _error_response(500, "INTERNAL_ERROR", "An internal orchestration error occurred")
+
+    @app.get("/health/live", response_model=HealthResponse)
+    async def health_live() -> HealthResponse:
+        return HealthResponse(status="alive")
+
+    @app.get("/health/ready", response_model=HealthResponse)
+    async def health_ready(request: Request) -> JSONResponse | HealthResponse:
+        check: ReadinessCheck | None = getattr(request.app.state, "readiness_check", None)
+        if check is not None and not await check():
+            return _error_response(503, "SERVICE_UNAVAILABLE", "Database dependency is not ready")
+        return HealthResponse(status="ready")
+
+    @app.post("/api/v1/sessions/turns", response_model=SessionTurnResponse)
+    async def submit_session_turn(
+        payload: SessionTurnRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> SessionTurnResponse:
+        svc: AuthenticatedRequestService = request.app.state.request_service
+        result = await svc.handle_session_turn(
+            authorization=authorization,
+            conversation_id=payload.conversation_id,
+            request_id=payload.request_id,
+            message_text=payload.message,
+        )
+        assert isinstance(result, SessionTurnResult)
+        return _to_turn_response(result)
+
+    @app.post(
+        "/api/v1/executions/{execution_id}/refund-decision",
+        response_model=SessionTurnResponse,
+    )
+    async def submit_refund_decision(
+        execution_id: UUID,
+        payload: RefundDecisionRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> SessionTurnResponse:
+        svc: AuthenticatedRequestService = request.app.state.request_service
+        result = await svc.submit_refund_decision(
+            authorization=authorization,
+            conversation_id=payload.conversation_id,
+            execution_id=execution_id,
+            decision=payload.decision,
+            approval_token=payload.approval_token,
+        )
+        assert isinstance(result, SessionTurnResult)
+        return _to_turn_response(result)
+
+    @app.get("/api/v1/executions/{execution_id}", response_model=ExecutionStatusResponse)
+    async def get_execution_status(
+        execution_id: UUID,
+        request: Request,
+        conversation_id: str = Query(..., min_length=1, max_length=200),
+        authorization: str | None = Header(default=None),
+    ) -> ExecutionStatusResponse | JSONResponse:
+        svc: AuthenticatedRequestService = request.app.state.request_service
+        result = await svc.get_execution_status(
+            authorization=authorization,
+            conversation_id=conversation_id,
+            execution_id=execution_id,
+        )
+        assert isinstance(result, SessionTurnStatusResult)
+        if result.status is None:
+            return _error_response(404, "NOT_FOUND", "Execution not found")
+        return ExecutionStatusResponse(
+            execution_id=result.execution_id,
+            status=result.status,
+            response_text=result.response_text,
+        )
+
+    return app
+
+
+app = create_app()

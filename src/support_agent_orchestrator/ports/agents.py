@@ -12,6 +12,7 @@ class GenerationRequest:
 
     system_instruction: str
     messages: tuple[RoutingMessage, ...]
+    presentation_context: str | None = None
 
 
 class AgentResponseGenerator(Protocol):

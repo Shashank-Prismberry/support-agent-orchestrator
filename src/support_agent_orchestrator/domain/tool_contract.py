@@ -1,4 +1,4 @@
-"""Production-owned canonical contract for the six Contract v3.0 MCP tools.
+"""Production-owned canonical contract for the eight Contract v4.1 MCP tools.
 
 This module is the single production definition of the application-facing MCP tool
 surface. Capability adapters, the specialist dispatcher and test doubles all consume
@@ -32,20 +32,37 @@ CANONICAL_TOOL_NAMES: Final[tuple[str, ...]] = (
     "search_tickets",
     "create_ticket",
     "update_ticket_status",
+    "get_internal_notes",
     "add_internal_note",
+    "add_ticket_message",
     "issue_refund",
 )
 
+MUTATING_IDEMPOTENT_TOOL_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "create_ticket",
+        "update_ticket_status",
+        "add_internal_note",
+        "add_ticket_message",
+    }
+)
+
+_IDEMPOTENCY_KEY_PROPERTY: Final[dict[str, Any]] = {
+    "anyOf": [{"type": "string"}, {"type": "null"}],
+    "default": None,
+    "description": "Optional idempotency key for safe retries.",
+}
+
 
 def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
-    """Construct explicit, clean model-visible schemas for the six canonical tools.
+    """Construct explicit, clean model-visible schemas for the eight canonical tools.
 
     CRITICAL SECURITY INVARIANT:
-    Model-visible schemas must NEVER include authentication or identity fields:
-    - No `session_token`
-    - No `auth_token`
-    - No `authorization`
-    - No `user_context`
+    Model-visible schemas must NEVER include authentication, identity, or service keys:
+    - No `session_token` / `auth_token` / `authorization`
+    - No `user_context` / `context` / `caller_context`
+    - No `internal_service_key` / `x_internal_service_key`
+    - No `user_id` / `org_id` / `tenant_id`
     """
     return {
         "get_ticket_details": CanonicalToolDefinition(
@@ -70,34 +87,45 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "type": "object",
                 "properties": {
                     "query": {
-                        "type": "string",
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
                         "description": "Search term matched against title and description.",
                     },
                     "status": {
-                        "type": "string",
-                        "enum": ["open", "in_progress", "resolved", "closed"],
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["open", "in_progress", "resolved", "closed"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
                         "description": "Optional ticket status filter.",
                     },
                     "priority": {
-                        "type": "string",
-                        "enum": ["low", "medium", "high", "urgent"],
+                        "anyOf": [
+                            {"type": "string", "enum": ["low", "medium", "high", "urgent"]},
+                            {"type": "null"},
+                        ],
+                        "default": None,
                         "description": "Optional priority filter.",
                     },
                     "category": {
-                        "type": "string",
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
                         "description": "Optional category filter.",
                     },
                     "limit": {
-                        "type": "integer",
+                        "anyOf": [
+                            {"type": "integer", "minimum": 1, "maximum": 50},
+                            {"type": "null"},
+                        ],
                         "default": 10,
-                        "minimum": 1,
-                        "maximum": 50,
                         "description": "Max results to return (default: 10).",
                     },
                     "offset": {
-                        "type": "integer",
+                        "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
-                        "minimum": 0,
                         "description": "Pagination offset.",
                     },
                 },
@@ -107,7 +135,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
         ),
         "create_ticket": CanonicalToolDefinition(
             name="create_ticket",
-            description="Create a new support ticket.",
+            description="Create a support ticket strictly for unresolved issue escalation.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -165,6 +193,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "default": None,
                         "description": "Deprecated compatibility field.",
                     },
+                    "idempotency_key": dict(_IDEMPOTENCY_KEY_PROPERTY),
                 },
                 "required": [],
                 "additionalProperties": False,
@@ -190,8 +219,37 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "default": None,
                         "description": "Optional resolution/transition explanation.",
                     },
+                    "idempotency_key": dict(_IDEMPOTENCY_KEY_PROPERTY),
                 },
                 "required": ["ticket_id", "status"],
+                "additionalProperties": False,
+            },
+        ),
+        "get_internal_notes": CanonicalToolDefinition(
+            name="get_internal_notes",
+            description="Retrieve staff-only internal notes for a ticket.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "ticket_id": {
+                        "anyOf": [{"type": "string"}, {"type": "integer"}],
+                        "description": "Target ticket UUID.",
+                    },
+                    "limit": {
+                        "anyOf": [
+                            {"type": "integer", "minimum": 1, "maximum": 100},
+                            {"type": "null"},
+                        ],
+                        "default": 50,
+                        "description": "Max notes to return (default: 50).",
+                    },
+                    "offset": {
+                        "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+                        "default": 0,
+                        "description": "Pagination offset.",
+                    },
+                },
+                "required": ["ticket_id"],
                 "additionalProperties": False,
             },
         ),
@@ -211,8 +269,44 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "maxLength": 10000,
                         "description": "Internal staff-only note text.",
                     },
+                    "idempotency_key": dict(_IDEMPOTENCY_KEY_PROPERTY),
                 },
                 "required": ["ticket_id", "note"],
+                "additionalProperties": False,
+            },
+        ),
+        "add_ticket_message": CanonicalToolDefinition(
+            name="add_ticket_message",
+            description="Post a public dialogue message to a customer support ticket.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "ticket_id": {
+                        "anyOf": [{"type": "string"}, {"type": "integer"}],
+                        "description": "Target ticket UUID.",
+                    },
+                    "body": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 10000,
+                        "description": "Public dialogue message body.",
+                    },
+                    "sender_type": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["customer", "support_agent", "ai_agent", "system"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": (
+                            "Sender type: 'customer', 'support_agent', 'ai_agent', or 'system'."
+                        ),
+                    },
+                    "idempotency_key": dict(_IDEMPOTENCY_KEY_PROPERTY),
+                },
+                "required": ["ticket_id", "body"],
                 "additionalProperties": False,
             },
         ),

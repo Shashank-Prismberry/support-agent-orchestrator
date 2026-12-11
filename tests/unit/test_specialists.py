@@ -198,9 +198,11 @@ async def test_specialist_dispatches_structured_tool_decision(
         ("UNAUTHORIZED", "Authentication"),
         ("FORBIDDEN", "permission"),
         ("NOT_FOUND", "could not be found"),
+        ("CONFLICT", "conflicts"),
         ("VALIDATION_ERROR", "invalid"),
         ("REQUIRES_APPROVAL", "approval"),
         ("SERVICE_UNAVAILABLE", "unavailable"),
+        ("UNKNOWN_CODE", "could not be completed"),
     ],
 )
 @pytest.mark.asyncio

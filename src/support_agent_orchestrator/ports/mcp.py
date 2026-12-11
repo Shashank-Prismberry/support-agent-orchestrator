@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
 
+from support_agent_orchestrator.domain.context import TrustedUserContext
+
 
 class MCPClientError(Exception):
     """Base application-owned MCP failure carrying a safe code and message."""
@@ -52,12 +54,13 @@ class MCPProtocolError(MCPClientError):
 
 @runtime_checkable
 class MCPToolClient(Protocol):
-    """Provider-independent async boundary for one authenticated MCP tool call."""
+    """Provider-independent async boundary for one v4.1 trusted-context MCP tool call."""
 
     async def call_tool(
         self,
         name: str,
         arguments: dict[str, Any] | None = None,
         *,
-        auth_token: str,
+        user_context: TrustedUserContext,
+        idempotency_key: str | None = None,
     ) -> object: ...

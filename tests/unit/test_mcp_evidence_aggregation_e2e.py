@@ -2,7 +2,7 @@
 
 import json
 from typing import Any, get_type_hints
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
@@ -14,7 +14,6 @@ from support_agent_orchestrator.application.scheduler import DagScheduler
 from support_agent_orchestrator.application.specialist_executor import (
     SpecialistTaskDispatcher,
     _build_mcp_evidence,
-    request_auth_token,
 )
 from support_agent_orchestrator.application.specialists import SpecialistNode
 from support_agent_orchestrator.domain.context import TrustedUserContext
@@ -85,12 +84,44 @@ def _task(task_id: str, specialist: str = "triage") -> PlannedTask:
     )
 
 
-def _req(task_id: str, specialist: str = "triage") -> SpecialistTaskRequest:
+_DEFAULT_ALICE_ID = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+
+
+def _sample_user_context(
+    *,
+    user_id: UUID = _DEFAULT_ALICE_ID,
+    permissions: tuple[str, ...] = (
+        "ticket.read:org",
+        "ticket.status:update",
+        "refund.issue",
+    ),
+) -> TrustedUserContext:
+    return TrustedUserContext(
+        id=user_id,
+        org_id=UUID("11111111-1111-1111-1111-111111111111"),
+        customer_id=None,
+        role="Support_Agent",
+        permissions=permissions,
+        authorized_kb_tiers=("public",),
+    )
+
+
+def _req(
+    task_id: str,
+    specialist: str = "triage",
+    *,
+    user_context: TrustedUserContext | None = None,
+    use_default_context: bool = True,
+) -> SpecialistTaskRequest:
+    resolved = (
+        _sample_user_context() if (user_context is None and use_default_context) else user_context
+    )
     return SpecialistTaskRequest(
         task_id=task_id,
         specialist=specialist,  # type: ignore[arg-type]
         objective=f"Execute {task_id}",
         expected_outputs=("Outcome",),
+        user_context=resolved,
     )
 
 
@@ -119,18 +150,17 @@ async def test_evidence_integrity_from_mcp_responses():
 
 
 @pytest.mark.parametrize(
-    ("ticket_id", "auth_token", "expected_code"),
+    ("ticket_id", "user_context", "expected_code"),
     [
-        ("TCK-1", "", "UNAUTHORIZED"),
-        ("TCK-1", "invalid-token", "UNAUTHORIZED"),
-        ("TCK-1", "forbidden-token", "FORBIDDEN"),
-        ("NOT_FOUND", "fake-jwt", "NOT_FOUND"),
-        ("BACKEND_UNAVAILABLE", "fake-jwt", "BACKEND_UNAVAILABLE"),
+        ("TCK-1", None, "UNAUTHORIZED"),
+        ("TCK-1", _sample_user_context(permissions=()), "FORBIDDEN"),
+        ("NOT_FOUND", _sample_user_context(), "NOT_FOUND"),
+        ("BACKEND_UNAVAILABLE", _sample_user_context(), "BACKEND_UNAVAILABLE"),
     ],
 )
 async def test_mcp_error_codes_preserved_without_fabricating_evidence(
     ticket_id: str,
-    auth_token: str,
+    user_context: TrustedUserContext | None,
     expected_code: str,
 ):
     """MCP error responses remain failed with zero fabricated evidence."""
@@ -139,8 +169,9 @@ async def test_mcp_error_codes_preserved_without_fabricating_evidence(
             {"tool_name": "get_ticket_details", "arguments": {"ticket_id": ticket_id}}
         )
         dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp_client)
-        with request_auth_token(auth_token):
-            res = await dispatcher.execute(_req("t_err", "triage"))
+        res = await dispatcher.execute(
+            _req("t_err", "triage", user_context=user_context, use_default_context=False)
+        )
 
     assert res.status == "failed"
     assert res.safe_error_code == expected_code
@@ -183,10 +214,9 @@ async def test_aggregation_and_response_synthesis_scenarios():
             mcp_client=mcp_client,
         )
 
-        with request_auth_token("fake-jwt-alice"):
-            r_ok = await d_ok.execute(_req("t_ok", "triage"))
-            r_fail = await d_fail.execute(_req("t_fail", "triage"))
-            r_blocked = await d_refund_blocked.execute(_req("b_blocked", "billing"))
+        r_ok = await d_ok.execute(_req("t_ok", "triage"))
+        r_fail = await d_fail.execute(_req("t_fail", "triage"))
+        r_blocked = await d_refund_blocked.execute(_req("b_blocked", "billing"))
 
     # 1. Partial failure: one succeeded, one failed
     plan_partial = ValidatedPlan(tasks=(_task("t_ok"), _task("t_fail")))
@@ -301,8 +331,7 @@ async def test_langgraph_end_to_end_mcp_execution_and_checkpoint_safety():
             messages=[HumanMessage(content="Check ticket TCK-777")],
         )
 
-        with request_auth_token(secret_jwt):
-            final_state = await graph.ainvoke(graph_input)
+        final_state = await graph.ainvoke(graph_input)
 
     # Public AgentState remains 4 fields
     hints = get_type_hints(AgentState)

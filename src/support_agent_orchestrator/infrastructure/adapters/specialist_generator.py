@@ -56,7 +56,8 @@ SPECIALIST RESPONSIBILITIES & PERMITTED TOOLS:
   approval (refunds > $100.00), and requests that cannot be fulfilled.
   Never split a refund into smaller calls or supply an approval token.
 - `knowledge`:
-  Permitted tools: NONE. Always set `decision = "respond"` and `tool_name = null`.
+  Permitted MCP tools: NONE. Always set `decision = "respond"` and `tool_name = null`.
+  Answer grounded in retrieved knowledge excerpts when provided as untrusted evidence.
 """
 
 
@@ -98,6 +99,8 @@ def _to_langchain_messages(
             content=f"{SPECIALIST_REASONING_SYSTEM_PROMPT}{role_hint}\n\n{request.system_instruction}"
         )
     ]
+    if request.presentation_context:
+        messages.append(HumanMessage(content=request.presentation_context))
     for msg in request.messages:
         # Bounded context carries LangChain message types ("ai"); accept both spellings so
         # prior assistant turns are never replayed to the model as user text.

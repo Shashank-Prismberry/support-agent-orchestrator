@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 from typing import Any, get_type_hints
+from uuid import UUID
 
 import pytest
 from langchain_core.runnables import RunnableConfig
@@ -16,8 +17,8 @@ from support_agent_orchestrator.application.specialist_executor import (
     SpecialistTaskDispatcher,
     _check_refund_gate,
     _format_mcp_success_summary,
-    request_auth_token,
 )
+from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.domain.execution import DagExecutionState
 from support_agent_orchestrator.domain.planning import PlannedTask, ValidatedPlan
 from support_agent_orchestrator.domain.state import AgentState
@@ -59,12 +60,50 @@ class RecordingMockClient(MockMCPClient):
         return await super().call_tool(name, arguments, meta=meta)
 
 
-def _make_request(task_id: str, specialist: str) -> SpecialistTaskRequest:
+_DEFAULT_UID = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+_DEFAULT_ORG_ID = UUID("11111111-1111-1111-1111-111111111111")
+
+
+def _sample_user_context(
+    *,
+    user_id: UUID = _DEFAULT_UID,
+    org_id: UUID = _DEFAULT_ORG_ID,
+    role: str = "Support_Agent",
+) -> TrustedUserContext:
+    return TrustedUserContext(
+        id=user_id,
+        org_id=org_id,
+        customer_id=None,
+        role=role,
+        permissions=(
+            "ticket.read:own",
+            "ticket.read:org",
+            "ticket.write:org",
+            "ticket.status:update",
+            "ticket.note:read",
+            "ticket.note:write",
+            "refund.issue",
+        ),
+        authorized_kb_tiers=("public", "internal_staff"),
+    )
+
+
+def _make_request(
+    task_id: str,
+    specialist: str,
+    *,
+    user_context: TrustedUserContext | None = None,
+    use_default_context: bool = True,
+) -> SpecialistTaskRequest:
+    resolved_context = (
+        _sample_user_context() if (user_context is None and use_default_context) else user_context
+    )
     return SpecialistTaskRequest(
         task_id=task_id,
         specialist=specialist,  # type: ignore[arg-type]
         objective=f"Execute {specialist} task",
         expected_outputs=("Result",),
+        user_context=resolved_context,
     )
 
 
@@ -196,14 +235,19 @@ def test_unexpected_success_shape_has_neutral_summary(payload: object) -> None:
 
 
 @pytest.mark.asyncio
-async def test_triage_can_invoke_all_five_permitted_tools():
-    """Triage specialist can invoke all 5 permitted tools via ProductionMCPClient."""
+async def test_triage_can_invoke_all_seven_permitted_tools():
+    """Triage specialist can invoke all 7 permitted tools via ProductionMCPClient."""
     triage_calls = [
         ("get_ticket_details", {"ticket_id": "TCK-1001"}),
         ("search_tickets", {"query": "billing"}),
         ("create_ticket", {"title": "New issue", "description": "Details of the issue"}),
         ("update_ticket_status", {"ticket_id": "TCK-1001", "status": "resolved"}),
         ("add_internal_note", {"ticket_id": "TCK-1001", "note": "Internal note"}),
+        ("get_internal_notes", {"ticket_id": "TCK-1001"}),
+        (
+            "add_ticket_message",
+            {"ticket_id": "TCK-1001", "body": "Customer update", "sender_type": "ai_agent"},
+        ),
     ]
     assert SPECIALIST_TOOL_ALLOWLISTS["triage"] == {name for name, _ in triage_calls}
 
@@ -212,8 +256,7 @@ async def test_triage_can_invoke_all_five_permitted_tools():
         for idx, (tool_name, args) in enumerate(triage_calls):
             gen = StubGenerator({"tool_name": tool_name, "arguments": args})
             dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp_client)
-            with request_auth_token("fake-jwt-triage"):
-                res = await dispatcher.execute(_make_request(f"t_{idx}", "triage"))
+            res = await dispatcher.execute(_make_request(f"t_{idx}", "triage"))
             assert res.status == "succeeded", f"{tool_name} failed: {res.summary}"
             assert len(res.evidence) >= 1
             if tool_name == "get_ticket_details":
@@ -221,7 +264,7 @@ async def test_triage_can_invoke_all_five_permitted_tools():
                 assert "customer_id" not in res.summary
                 assert "description" not in res.summary
 
-    assert len(recording.calls) == 5
+    assert len(recording.calls) == 7
 
 
 @pytest.mark.asyncio
@@ -241,8 +284,7 @@ async def test_triage_cannot_invoke_issue_refund():
             }
         )
         dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp_client)
-        with request_auth_token("fake-jwt"):
-            res = await dispatcher.execute(_make_request("t_1", "triage"))
+        res = await dispatcher.execute(_make_request("t_1", "triage"))
 
     assert res.status == "failed"
     assert res.safe_error_code == "FORBIDDEN"
@@ -266,8 +308,7 @@ async def test_billing_can_invoke_issue_refund_and_not_triage_tools():
             }
         )
         dispatcher = SpecialistTaskDispatcher(billing=billing_ok, mcp_client=mcp_client)
-        with request_auth_token("fake-jwt-billing"):
-            res_ok = await dispatcher.execute(_make_request("b_1", "billing"))
+        res_ok = await dispatcher.execute(_make_request("b_1", "billing"))
         assert res_ok.status == "succeeded"
         assert res_ok.evidence[0].source_type == "invoice"
         assert res_ok.evidence[0].identifier == "inv-101"
@@ -276,8 +317,7 @@ async def test_billing_can_invoke_issue_refund_and_not_triage_tools():
             {"tool_name": "get_ticket_details", "arguments": {"ticket_id": "TCK-1"}}
         )
         dispatcher_bad = SpecialistTaskDispatcher(billing=billing_bad, mcp_client=mcp_client)
-        with request_auth_token("fake-jwt-billing"):
-            res_bad = await dispatcher_bad.execute(_make_request("b_2", "billing"))
+        res_bad = await dispatcher_bad.execute(_make_request("b_2", "billing"))
         assert res_bad.status == "failed"
         assert res_bad.safe_error_code == "FORBIDDEN"
 
@@ -290,48 +330,54 @@ async def test_knowledge_cannot_invoke_mcp_tools():
     async with ProductionMCPClient(client=recording) as mcp_client:
         gen = StubGenerator({"tool_name": "search_tickets", "arguments": {"query": "test"}})
         dispatcher = SpecialistTaskDispatcher(knowledge=gen, mcp_client=mcp_client)
-        with request_auth_token("fake-jwt"):
-            res = await dispatcher.execute(_make_request("k_1", "knowledge"))
+        res = await dispatcher.execute(_make_request("k_1", "knowledge"))
     assert res.status == "failed"
     assert res.safe_error_code == "FORBIDDEN"
     assert len(recording.calls) == 0
 
 
 @pytest.mark.asyncio
-async def test_concurrent_requests_preserve_per_call_token_isolation():
-    """Concurrent specialist executions forward their own ContextVar auth_token."""
+async def test_concurrent_requests_preserve_per_call_context_isolation():
+    """Concurrent specialist executions forward their own TrustedUserContext."""
     recording = RecordingMockClient()
     async with ProductionMCPClient(client=recording) as mcp_client:
 
-        async def run_for_user(tid: str, token: str):
+        async def run_for_user(tid: str, user_id: UUID):
             gen = StubGenerator(
                 {"tool_name": "get_ticket_details", "arguments": {"ticket_id": tid}}
             )
             dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp_client)
-            with request_auth_token(token):
-                await asyncio.sleep(0.01)
-                return await dispatcher.execute(_make_request(f"task_{tid}", "triage"))
+            await asyncio.sleep(0.01)
+            return await dispatcher.execute(
+                _make_request(
+                    f"task_{tid}",
+                    "triage",
+                    user_context=_sample_user_context(user_id=user_id),
+                )
+            )
 
+        alice_id = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+        bob_id = UUID("bbbbbbb1-1111-1111-1111-111111111111")
+        charlie_id = UUID("ccccccc1-1111-1111-1111-111111111111")
         results = await asyncio.gather(
-            run_for_user("TCK-A", "jwt-alice-111"),
-            run_for_user("TCK-B", "jwt-bob-222"),
-            run_for_user("TCK-C", "jwt-charlie-333"),
+            run_for_user("TCK-A", alice_id),
+            run_for_user("TCK-B", bob_id),
+            run_for_user("TCK-C", charlie_id),
         )
 
     assert all(r.status == "succeeded" for r in results)
-    by_tid = {c["arguments"]["ticket_id"]: c["meta"]["authorization"] for c in recording.calls}
+    by_tid = {c["arguments"]["ticket_id"]: c["meta"]["context"]["user_id"] for c in recording.calls}
     assert by_tid == {
-        "TCK-A": "Bearer jwt-alice-111",
-        "TCK-B": "Bearer jwt-bob-222",
-        "TCK-C": "Bearer jwt-charlie-333",
+        "TCK-A": str(alice_id),
+        "TCK-B": str(bob_id),
+        "TCK-C": str(charlie_id),
     }
 
 
 @pytest.mark.asyncio
-async def test_missing_auth_token_fails_closed_and_no_jwt_leaks(caplog):
-    """Missing auth_token fails closed with UNAUTHORIZED; JWT never leaks into logs/results."""
+async def test_missing_user_context_fails_closed(caplog):
+    """Missing TrustedUserContext fails closed with UNAUTHORIZED."""
     recording = RecordingMockClient()
-    secret_jwt = "eyJhbGciOiJIUzI1NiJ9.super_secret.sig_999"
 
     with caplog.at_level(logging.DEBUG):
         async with ProductionMCPClient(client=recording) as mcp_client:
@@ -340,26 +386,22 @@ async def test_missing_auth_token_fails_closed_and_no_jwt_leaks(caplog):
             )
             dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp_client)
 
-            # Missing token -> UNAUTHORIZED, no MCP call made
-            res_missing = await dispatcher.execute(_make_request("t_1", "triage"))
+            # Missing context -> UNAUTHORIZED, no MCP call made
+            res_missing = await dispatcher.execute(
+                _make_request("t_1", "triage", use_default_context=False)
+            )
             assert res_missing.status == "failed"
             assert res_missing.safe_error_code == "UNAUTHORIZED"
             assert len(recording.calls) == 0
 
-            # With token -> no token in prompt, result, or logs
-            with request_auth_token(secret_jwt):
-                res_ok = await dispatcher.execute(_make_request("t_2", "triage"))
+            # With trusted context -> succeeds without exposing internal meta
+            res_ok = await dispatcher.execute(_make_request("t_2", "triage"))
             assert res_ok.status == "succeeded"
-            assert secret_jwt not in res_ok.summary
-            assert secret_jwt not in str(gen.seen_requests)
-
-    assert secret_jwt not in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_checkpointing_does_not_persist_raw_jwt():
     """Verify LangGraph MemorySaver checkpointing excludes configurable['auth_token']."""
-    secret_jwt = "eyJhbGciOiJIUzI1NiJ9.checkpoint_secret.sig_777"
     checkpointer = MemorySaver()
 
     builder = StateGraph(AgentState)
@@ -377,23 +419,22 @@ async def test_checkpointing_does_not_persist_raw_jwt():
             "thread_id": "thread-checkpoint-test",
         }
     }
-    with request_auth_token(secret_jwt):
-        await graph.ainvoke(
-            {
-                "messages": [],
-                "user_context": {"user_id": "u1", "org_id": "o1", "role": "Support_Agent"},
-                "active_agent": None,
-                "approval_status": "not_required",
-            },
-            config=config,
-        )
+    await graph.ainvoke(
+        {
+            "messages": [],
+            "user_context": {"user_id": "u1", "org_id": "o1", "role": "Support_Agent"},
+            "active_agent": None,
+            "approval_status": "not_required",
+        },
+        config=config,
+    )
 
     saved_tuple = await checkpointer.aget_tuple(
         {"configurable": {"thread_id": "thread-checkpoint-test"}}
     )
     assert saved_tuple is not None
-    assert secret_jwt not in str(saved_tuple.checkpoint)
-    assert secret_jwt not in str(saved_tuple.metadata)
+    assert "auth_token" not in str(saved_tuple.checkpoint)
+    assert "auth_token" not in str(saved_tuple.metadata)
 
 
 @pytest.mark.asyncio
@@ -414,8 +455,7 @@ async def test_refund_gate_blocks_over_100_and_rejects_llm_approval_token():
             }
         )
         dispatcher = SpecialistTaskDispatcher(billing=gen_high, mcp_client=mcp_client)
-        with request_auth_token("fake-jwt"):
-            res_high = await dispatcher.execute(_make_request("b_high", "billing"))
+        res_high = await dispatcher.execute(_make_request("b_high", "billing"))
         assert res_high.status == "failed"
         assert res_high.safe_error_code == "REQUIRES_APPROVAL"
         assert len(recording.calls) == 0
@@ -434,8 +474,7 @@ async def test_refund_gate_blocks_over_100_and_rejects_llm_approval_token():
             }
         )
         dispatcher_tok = SpecialistTaskDispatcher(billing=gen_tok, mcp_client=mcp_client)
-        with request_auth_token("fake-jwt"):
-            res_tok = await dispatcher_tok.execute(_make_request("b_tok", "billing"))
+        res_tok = await dispatcher_tok.execute(_make_request("b_tok", "billing"))
         assert res_tok.status == "failed"
         assert res_tok.safe_error_code == "VALIDATION_ERROR"
         assert len(recording.calls) == 0
@@ -461,8 +500,7 @@ async def test_invalid_refund_amount_never_invokes_mcp(amount: str):
             }
         )
         dispatcher = SpecialistTaskDispatcher(billing=gen, mcp_client=mcp_client)
-        with request_auth_token("fake-jwt"):
-            result = await dispatcher.execute(_make_request("b_invalid", "billing"))
+        result = await dispatcher.execute(_make_request("b_invalid", "billing"))
 
     assert result.status == "failed"
     assert result.safe_error_code == "VALIDATION_ERROR"
@@ -484,9 +522,8 @@ async def test_partial_failure_preserved_for_p4_aggregation():
         d_ok = SpecialistTaskDispatcher(triage=gen_ok, mcp_client=mcp_client)
         d_fail = SpecialistTaskDispatcher(triage=gen_fail, mcp_client=mcp_client)
 
-        with request_auth_token("fake-jwt"):
-            r_ok = await d_ok.execute(_make_request("task_1", "triage"))
-            r_fail = await d_fail.execute(_make_request("task_2", "triage"))
+        r_ok = await d_ok.execute(_make_request("task_1", "triage"))
+        r_fail = await d_fail.execute(_make_request("task_2", "triage"))
 
     assert r_ok.status == "succeeded"
     assert r_fail.status == "failed"

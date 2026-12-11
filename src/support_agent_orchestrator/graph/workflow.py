@@ -4,8 +4,10 @@ from collections.abc import Callable, Mapping
 from typing import Literal
 
 from langchain_core.messages import AIMessage, HumanMessage
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Command, StateSnapshot
 
 from support_agent_orchestrator.application.aggregation import AggregationService
 from support_agent_orchestrator.application.conversational import generate_conversational_response
@@ -24,8 +26,10 @@ from support_agent_orchestrator.application.supervisor import (
     InvalidTrustedContextError,
     Supervisor,
 )
+from support_agent_orchestrator.domain.account_memory import AccountPreference
 from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
-from support_agent_orchestrator.domain.execution import DagExecutionState
+from support_agent_orchestrator.domain.context import ConversationChannel
+from support_agent_orchestrator.domain.execution import DagExecutionState, TaskResult
 from support_agent_orchestrator.domain.input import (
     InternalGraphInput,
     InvalidInternalGraphInputError,
@@ -46,6 +50,10 @@ class _WorkflowState(AgentState):
     planning_result: PlanningResult | None
     dag_execution_state: DagExecutionState | None
     aggregated_outcome: AggregatedExecutionOutcome | None
+    last_task_result: TaskResult | None
+    account_preferences: tuple[AccountPreference, ...]
+    conversation_channel: ConversationChannel
+    ticket_id: str | None
 
 
 class AsyncOnlyGraphError(RuntimeError):
@@ -55,8 +63,9 @@ class AsyncOnlyGraphError(RuntimeError):
 class OrchestrationGraph:
     """Async graph facade that hides private workflow state from callers."""
 
-    def __init__(self, graph: CompiledStateGraph) -> None:
+    def __init__(self, graph: CompiledStateGraph, *, has_checkpointer: bool = False) -> None:
         self._graph = graph
+        self._has_checkpointer = has_checkpointer
 
     def invoke(self, graph_input: InternalGraphInput) -> WorkflowResult:
         raise AsyncOnlyGraphError(
@@ -67,8 +76,61 @@ class OrchestrationGraph:
         """Invoke the workflow and wrap its public state and planning disposition."""
 
         state = self._prepare_state(graph_input)
-        result = await self._graph.ainvoke(state)
+        if self._has_checkpointer:
+            if not graph_input.thread_id or not graph_input.thread_id.strip():
+                raise ValueError("A validated thread_id is required when checkpointing is enabled")
+            result = await self._graph.ainvoke(
+                state,
+                config={"configurable": {"thread_id": graph_input.thread_id}},
+            )
+        else:
+            result = await self._graph.ainvoke(state)
+        return self._build_workflow_result(result)
+
+    async def aget_state(self, *, thread_id: str) -> StateSnapshot:
+        """Load persisted checkpoint state for a validated thread_id."""
+        if not self._has_checkpointer:
+            raise ValueError("Checkpointing is not enabled on this graph")
+        if not thread_id or not thread_id.strip():
+            raise ValueError("A validated thread_id is required to load checkpoint state")
+        return await self._graph.aget_state({"configurable": {"thread_id": thread_id}})
+
+    async def aresume(
+        self,
+        *,
+        thread_id: str,
+        resume_value: object = None,
+    ) -> WorkflowResult:
+        """Resume a checkpointed execution from its persisted state without restarting START."""
+        if not self._has_checkpointer:
+            raise ValueError("Checkpointing is not enabled on this graph")
+        if not thread_id or not thread_id.strip():
+            raise ValueError("A validated thread_id is required to resume checkpointed state")
+        config = {"configurable": {"thread_id": thread_id}}
+        snapshot = await self._graph.aget_state(config)
+        if snapshot is None or not snapshot.values:
+            raise ValueError("No checkpoint state found to resume")
+        payload = Command(resume=resume_value) if resume_value is not None else None
+        result = await self._graph.ainvoke(payload, config=config)
+        return self._build_workflow_result(result)
+
+    @staticmethod
+    def _build_workflow_result(result: Mapping[str, object]) -> WorkflowResult:
         public_state = {key: result[key] for key in AgentState.__annotations__}
+        interrupts = result.get("__interrupt__")
+        if isinstance(interrupts, (list, tuple)) and interrupts:
+            first = interrupts[0]
+            raw_payload = getattr(first, "value", first)
+            interrupt_payload = dict(raw_payload) if isinstance(raw_payload, Mapping) else None
+            public_state["approval_status"] = "pending"
+            return WorkflowResult(
+                state=public_state,
+                disposition="waiting_for_approval",
+                dag_execution=result.get("dag_execution_state"),
+                aggregated_outcome=result.get("aggregated_outcome"),
+                last_task_result=result.get("last_task_result"),
+                interrupt_payload=interrupt_payload,
+            )
         planning_result = result.get("planning_result")
         if isinstance(planning_result, PlanningResult):
             return WorkflowResult(
@@ -78,6 +140,7 @@ class OrchestrationGraph:
                 clarification_question=planning_result.clarification_question,
                 dag_execution=result.get("dag_execution_state"),
                 aggregated_outcome=result.get("aggregated_outcome"),
+                last_task_result=result.get("last_task_result"),
             )
 
         analyzed_request = result.get("analyzed_request")
@@ -90,6 +153,7 @@ class OrchestrationGraph:
             disposition=analyzed_request.analysis.mode,
             dag_execution=result.get("dag_execution_state"),
             aggregated_outcome=result.get("aggregated_outcome"),
+            last_task_result=result.get("last_task_result"),
         )
 
     @staticmethod
@@ -108,6 +172,10 @@ class OrchestrationGraph:
             "planning_result": None,
             "dag_execution_state": None,
             "aggregated_outcome": None,
+            "last_task_result": None,
+            "account_preferences": graph_input.account_preferences,
+            "conversation_channel": graph_input.conversation_channel,
+            "ticket_id": graph_input.ticket_id,
         }
 
 
@@ -121,6 +189,7 @@ def build_orchestration_graph(
     dag_scheduler: DagScheduler,
     result_aggregator: ResultAggregator | None = None,
     response_synthesizer: ResponseSynthesizer | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
 ) -> OrchestrationGraph:
     """Build the Analyzer-first graph with all response paths explicitly injected."""
 
@@ -192,7 +261,10 @@ def build_orchestration_graph(
     graph.add_edge("dag_executor", "aggregator")
     graph.add_edge("aggregator", END)
     graph.add_edge("conversational_response", END)
-    return OrchestrationGraph(graph.compile())
+    return OrchestrationGraph(
+        graph.compile(checkpointer=checkpointer),
+        has_checkpointer=checkpointer is not None,
+    )
 
 
 def _request_analyzer_node(
@@ -241,7 +313,11 @@ def _conversational_response_node(
         )
         if current_request is None:
             raise ValueError("A current user request is required for a conversational response")
-        response = await generate_conversational_response(generator, current_request.content)
+        response = await generate_conversational_response(
+            generator,
+            current_request.content,
+            account_preferences=state.get("account_preferences", ()),
+        )
         return {"messages": [response]}
 
     return respond
@@ -313,7 +389,10 @@ def _aggregator_node(
             user_context=state.get("user_context"),
         )
         aggregated_outcome = await aggregator.aggregate(agg_input)
-        response_text = await synthesizer.synthesize(aggregated_outcome)
+        response_text = await synthesizer.synthesize(
+            aggregated_outcome,
+            account_preferences=state.get("account_preferences", ()),
+        )
 
         return {
             "aggregated_outcome": aggregated_outcome,
@@ -344,7 +423,7 @@ def _active_agent_route(state: AgentState) -> ActiveAgent:
 def _node_callable(node: object) -> object:
     if isinstance(node, SpecialistNode):
 
-        async def invoke(state: AgentState) -> dict[str, object]:
+        async def invoke(state: _WorkflowState) -> dict[str, object]:
             return await node(state)
 
         return invoke

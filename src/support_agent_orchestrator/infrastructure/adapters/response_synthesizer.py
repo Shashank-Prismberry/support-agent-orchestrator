@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from typing import Any, Final
 
 from langchain_core.language_models.chat_models import BaseChatModel
@@ -14,6 +15,7 @@ from support_agent_orchestrator.application.response_synthesis import (
     ResponseSynthesizer,
 )
 from support_agent_orchestrator.config.settings import Settings
+from support_agent_orchestrator.domain.account_memory import AccountPreference
 from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
 from support_agent_orchestrator.infrastructure.adapters.llm import ChatModelFactory
 from support_agent_orchestrator.ports.agents import AgentResponseGenerator, GenerationRequest
@@ -66,6 +68,8 @@ class _LangChainSynthesisGenerator(AgentResponseGenerator):
                 content=f"{RESPONSE_SYNTHESIZER_SYSTEM_PROMPT}\n\n{request.system_instruction}"
             )
         ]
+        if request.presentation_context:
+            messages.append(HumanMessage(content=request.presentation_context))
         for msg in request.messages:
             if msg.role in _ASSISTANT_ROLES:
                 messages.append(AIMessage(content=msg.content))
@@ -114,6 +118,11 @@ class LangChainResponseSynthesizer(ResponseSynthesizer):
             self._chat_model = factory.create_chat_model()
         self._service = ResponseSynthesisService(_LangChainSynthesisGenerator(self._chat_model))
 
-    async def synthesize(self, outcome: AggregatedExecutionOutcome) -> str:
+    async def synthesize(
+        self,
+        outcome: AggregatedExecutionOutcome,
+        *,
+        account_preferences: Sequence[AccountPreference] = (),
+    ) -> str:
         """Synthesize a customer-facing response with citation validation and safe fallback."""
-        return await self._service.synthesize(outcome)
+        return await self._service.synthesize(outcome, account_preferences=account_preferences)

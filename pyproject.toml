@@ -18,6 +18,12 @@ dependencies = [
     "python-dotenv>=1.2,<2.0",
     "sqlalchemy[asyncio]>=2.0,<3.0",
     "langchain-groq>=1.2.1",
+    "langgraph-checkpoint-postgres>=3.2.1",
+    "psycopg[binary]>=3.3.9",
+    "fastapi>=0.165.2",
+    "httpx>=0.28.1",
+    "uvicorn>=0.55.0",
+    "redis>=5.2.0",
 ]
 
 

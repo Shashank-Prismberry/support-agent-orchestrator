@@ -8,16 +8,30 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from decimal import Decimal, InvalidOperation
 from typing import Any, Final
+from uuid import UUID
 
+from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
 from support_agent_orchestrator.application.prompts import (
     _RESPONSIBILITIES,
     build_specialist_instruction,
+    format_knowledge_retrieval_context,
 )
-from support_agent_orchestrator.application.specialists import SpecialistExecutionError
+from support_agent_orchestrator.application.specialists import (
+    SpecialistExecutionError,
+    format_safe_error_message,
+)
+from support_agent_orchestrator.domain.approval import PendingRefundApproval
 from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.domain.execution import EvidenceRef, SafeErrorCode, TaskResult
+from support_agent_orchestrator.domain.input import (
+    InvalidInternalGraphInputError,
+    validate_internal_user_context,
+)
 from support_agent_orchestrator.domain.planning import SpecialistName
-from support_agent_orchestrator.domain.tool_contract import CANONICAL_TOOL_DEFINITIONS
+from support_agent_orchestrator.domain.tool_contract import (
+    CANONICAL_TOOL_DEFINITIONS,
+    MUTATING_IDEMPOTENT_TOOL_NAMES,
+)
 from support_agent_orchestrator.ports.agents import AgentResponseGenerator, GenerationRequest
 from support_agent_orchestrator.ports.execution import (
     SpecialistTaskExecutor,
@@ -43,7 +57,9 @@ SPECIALIST_TOOL_ALLOWLISTS: Final[dict[SpecialistName, frozenset[str]]] = {
             "search_tickets",
             "create_ticket",
             "update_ticket_status",
+            "get_internal_notes",
             "add_internal_note",
+            "add_ticket_message",
         }
     ),
     "billing": frozenset({"issue_refund"}),
@@ -57,15 +73,68 @@ FORBIDDEN_LLM_TOOL_ARGUMENTS: Final[frozenset[str]] = frozenset(
         "auth_token",
         "authorization",
         "ctx",
+        "context",
+        "caller_context",
+        "internal_service_key",
+        "x_internal_service_key",
         "user_id",
         "org_id",
         "tenant_id",
+        "permissions",
+        "role",
+        "authorized_kb_tiers",
         "approval_token",
     }
 )
 
 
 _REQUEST_AUTH_TOKEN: ContextVar[str | None] = ContextVar("_REQUEST_AUTH_TOKEN", default=None)
+_REQUEST_APPROVAL_TOKEN: ContextVar[str | None] = ContextVar(
+    "_REQUEST_APPROVAL_TOKEN", default=None
+)
+_EXECUTION_IDEMPOTENCY_JOB_ID: ContextVar[str | None] = ContextVar(
+    "_EXECUTION_IDEMPOTENCY_JOB_ID", default=None
+)
+
+
+@contextmanager
+def execution_idempotency_scope(job_id: str | None) -> Iterator[None]:
+    """Bind a deterministic job/execution identifier for operation-level idempotency."""
+    clean_job_id = job_id.strip() if isinstance(job_id, str) and job_id.strip() else None
+    reset_tok = _EXECUTION_IDEMPOTENCY_JOB_ID.set(clean_job_id)
+    try:
+        yield
+    finally:
+        _EXECUTION_IDEMPOTENCY_JOB_ID.reset(reset_tok)
+
+
+def get_execution_idempotency_job_id() -> str | None:
+    """Return the active deterministic job/execution identifier, or None."""
+    return _EXECUTION_IDEMPOTENCY_JOB_ID.get()
+
+
+def derive_operation_idempotency_key(
+    *,
+    job_id: str | None,
+    operation_id: str | None,
+    explicit_key: str | None = None,
+) -> str | None:
+    """Derive a stable operation idempotency key without fabricating random keys.
+
+    If ``explicit_key`` is provided, it is preserved verbatim. Otherwise a deterministic
+    key is returned only when both a stable ``job_id`` and a stable ``operation_id``
+    are present.
+    """
+    if isinstance(explicit_key, str) and explicit_key.strip():
+        return explicit_key.strip()
+    if (
+        isinstance(job_id, str)
+        and job_id.strip()
+        and isinstance(operation_id, str)
+        and operation_id.strip()
+    ):
+        return f"{job_id.strip()}:{operation_id.strip()}"
+    return None
 
 
 @contextmanager
@@ -78,6 +147,23 @@ def request_auth_token(token: str | None) -> Iterator[None]:
         yield
     finally:
         _REQUEST_AUTH_TOKEN.reset(reset_tok)
+
+
+def get_request_approval_token() -> str | None:
+    """Return the active request-scoped refund approval token, or None."""
+    return _REQUEST_APPROVAL_TOKEN.get()
+
+
+@contextmanager
+def request_approval_token(token: str | None) -> Iterator[None]:
+    """Bind a Backend-issued single-use refund approval token without touching state/checkpoints."""
+    reset_tok = _REQUEST_APPROVAL_TOKEN.set(
+        token.strip() if isinstance(token, str) and token.strip() else None
+    )
+    try:
+        yield
+    finally:
+        _REQUEST_APPROVAL_TOKEN.reset(reset_tok)
 
 
 def get_request_auth_token() -> str | None:
@@ -176,8 +262,31 @@ def _validate_tool_arguments(
     return None
 
 
-def _check_refund_gate(arguments: dict[str, Any]) -> str | None:
-    """Enforce the pre-AGT-3.1 refund approval gate for amounts > $100.00."""
+def extract_pending_refund_approval(arguments: Mapping[str, Any]) -> PendingRefundApproval | None:
+    """Return PendingRefundApproval if arguments represent a valid refund > $100.00."""
+    try:
+        amount_dec = Decimal(str(arguments.get("amount")))
+        if not amount_dec.is_finite() or amount_dec <= REFUND_APPROVAL_THRESHOLD:
+            return None
+        invoice_id = UUID(str(arguments.get("invoice_id")))
+        reason = str(arguments.get("reason") or "").strip()
+        idempotency_key = str(arguments.get("idempotency_key") or "").strip()
+        return PendingRefundApproval(
+            invoice_id=invoice_id,
+            amount=amount_dec,
+            reason=reason,
+            idempotency_key=idempotency_key,
+        )
+    except Exception:
+        return None
+
+
+def _check_refund_gate(
+    arguments: dict[str, Any],
+    *,
+    approval_token: str | None = None,
+) -> str | None:
+    """Enforce the refund approval gate for amounts > $100.00."""
     amount_val = arguments.get("amount")
     try:
         amount_dec = Decimal(str(amount_val))
@@ -189,7 +298,7 @@ def _check_refund_gate(arguments: dict[str, Any]) -> str | None:
     if amount_dec <= Decimal("0"):
         return "VALIDATION_ERROR: Refund amount must be greater than zero."
 
-    if amount_dec > REFUND_APPROVAL_THRESHOLD:
+    if amount_dec > REFUND_APPROVAL_THRESHOLD and not approval_token:
         return (
             "REQUIRES_APPROVAL: Refunds exceeding $100.00 are blocked pending "
             "human-in-the-loop admin approval."
@@ -197,8 +306,67 @@ def _check_refund_gate(arguments: dict[str, Any]) -> str | None:
     return None
 
 
+def _normalize_search_tickets_payload(data: Any) -> tuple[list[Mapping[str, Any]], int]:
+    """Normalize `search_tickets` list or dict payloads, rejecting malformed shapes."""
+    if isinstance(data, list):
+        if not all(isinstance(item, Mapping) for item in data):
+            raise ValueError("search_tickets list payload contains non-mapping items")
+        return list(data), len(data)
+
+    if isinstance(data, Mapping):
+        if "tickets" not in data or not isinstance(data["tickets"], list):
+            raise ValueError("search_tickets mapping payload missing 'tickets' list")
+        tickets = data["tickets"]
+        if not all(isinstance(item, Mapping) for item in tickets):
+            raise ValueError("search_tickets mapping payload contains non-mapping ticket items")
+        total = data.get("total")
+        if total is not None and (
+            isinstance(total, bool) or not isinstance(total, int) or total < 0
+        ):
+            raise ValueError("search_tickets mapping payload contains invalid 'total'")
+        count = total if isinstance(total, int) and total >= len(tickets) else len(tickets)
+        return list(tickets), count
+
+    raise ValueError("search_tickets payload must be a list or mapping")
+
+
 def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
     """Build EvidenceRef items strictly from actual MCP tool output."""
+    if tool_name == "get_internal_notes" and isinstance(data, list):
+        refs: list[EvidenceRef] = []
+        for item in data[:5]:
+            if isinstance(item, Mapping):
+                nid = str(item.get("id") or "").strip()
+                tid = str(item.get("ticket_id") or "").strip()
+                if tid or nid:
+                    refs.append(
+                        EvidenceRef(
+                            source_type="ticket",
+                            identifier=tid or nid,
+                            summary=f"Internal note {nid or 'entry'} on ticket {tid or 'unknown'}.",
+                        )
+                    )
+        return tuple(refs)
+
+    if tool_name == "search_tickets":
+        try:
+            tickets, _ = _normalize_search_tickets_payload(data)
+        except ValueError:
+            return ()
+        refs = []
+        for item in tickets[:5]:
+            tid = str(item.get("ticket_id") or item.get("id") or "").strip()
+            if tid:
+                title = str(item.get("title") or item.get("subject") or "Ticket match").strip()
+                refs.append(
+                    EvidenceRef(
+                        source_type="ticket",
+                        identifier=tid,
+                        summary=title[:500],
+                    )
+                )
+        return tuple(refs)
+
     if not isinstance(data, Mapping):
         return ()
 
@@ -216,25 +384,6 @@ def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
             ),
         )
 
-    if tool_name == "search_tickets":
-        tickets = data.get("tickets")
-        if not isinstance(tickets, list):
-            return ()
-        refs: list[EvidenceRef] = []
-        for item in tickets[:5]:
-            if isinstance(item, Mapping):
-                tid = str(item.get("ticket_id") or item.get("id") or "").strip()
-                if tid:
-                    title = str(item.get("title") or "Ticket match").strip()
-                    refs.append(
-                        EvidenceRef(
-                            source_type="ticket",
-                            identifier=tid,
-                            summary=title[:500],
-                        )
-                    )
-        return tuple(refs)
-
     tid = str(data.get("ticket_id") or data.get("id") or "").strip()
     if not tid:
         return ()
@@ -249,6 +398,36 @@ def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
 
 def _format_mcp_success_summary(tool_name: str, data: Any) -> str:
     """Build a concise customer-facing summary from contract-supported MCP fields."""
+    if tool_name == "get_internal_notes" and isinstance(data, list):
+        count = len(data)
+        if count == 0:
+            return "No internal notes were found for the requested ticket."
+        return f"Retrieved {count} internal note{'s' if count != 1 else ''} for the ticket."
+
+    if tool_name == "search_tickets":
+        try:
+            tickets, count = _normalize_search_tickets_payload(data)
+        except ValueError:
+            return "The ticket search completed without recognized result details."
+        if count == 0:
+            return "No matching tickets were found."
+        summaries: list[str] = []
+        for item in tickets[:3]:
+            ticket_id = str(item.get("ticket_id") or item.get("id") or "").strip()
+            status = str(item.get("status") or "").strip()
+            title = str(item.get("title") or item.get("subject") or "").strip()
+            if ticket_id:
+                description = f"Ticket {ticket_id}"
+                if status:
+                    description += f" is {status}"
+                if title:
+                    description += f": {title}"
+                summaries.append(description)
+        prefix = f"Found {count} matching ticket" + ("s" if count != 1 else "")
+        if summaries:
+            prefix += ". " + "; ".join(summaries)
+        return prefix[:MAX_SUMMARY_OUTPUT_LENGTH]
+
     if not isinstance(data, Mapping):
         return f"The {tool_name} operation completed without recognized result details."
 
@@ -269,36 +448,6 @@ def _format_mcp_success_summary(tool_name: str, data: Any) -> str:
         if title:
             summary = f"{summary}. Title: {title}"
         return summary[:MAX_SUMMARY_OUTPUT_LENGTH]
-
-    if tool_name == "search_tickets":
-        tickets = data.get("tickets")
-        if not isinstance(tickets, list):
-            return "The ticket search completed without recognized result details."
-        total = data.get("total")
-        if isinstance(total, int) and not isinstance(total, bool) and total >= len(tickets):
-            count = total
-        else:
-            count = len(tickets)
-        if count == 0:
-            return "No matching tickets were found."
-        summaries: list[str] = []
-        for item in tickets[:3]:
-            if not isinstance(item, Mapping):
-                continue
-            ticket_id = str(item.get("ticket_id") or item.get("id") or "").strip()
-            status = str(item.get("status") or "").strip()
-            title = str(item.get("title") or "").strip()
-            if ticket_id:
-                description = f"Ticket {ticket_id}"
-                if status:
-                    description += f" is {status}"
-                if title:
-                    description += f": {title}"
-                summaries.append(description)
-        prefix = f"Found {count} matching ticket" + ("s" if count != 1 else "")
-        if summaries:
-            prefix += ". " + "; ".join(summaries)
-        return prefix[:MAX_SUMMARY_OUTPUT_LENGTH]
 
     if tool_name == "create_ticket":
         ticket_id = str(data.get("ticket_id") or data.get("id") or "").strip()
@@ -340,6 +489,19 @@ def _format_mcp_success_summary(tool_name: str, data: Any) -> str:
         if ticket_id:
             return f"Added an internal note to ticket {ticket_id}."
         return f"Added an internal note ({note_id})."
+
+    if tool_name == "add_ticket_message":
+        ticket_id = str(data.get("ticket_id") or "").strip()
+        msg_id = str(data.get("id") or "").strip()
+        sender_type = str(data.get("sender_type") or "").strip()
+        if not ticket_id and not msg_id:
+            return "The ticket message operation completed without recognized result details."
+        summary = (
+            f"Posted message to ticket {ticket_id}" if ticket_id else f"Posted message {msg_id}"
+        )
+        if sender_type:
+            summary += f" as {sender_type}"
+        return f"{summary}."
 
     if tool_name == "issue_refund":
         invoice_id = str(data.get("invoice_id") or data.get("id") or "").strip()
@@ -444,6 +606,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
         default_generator: AgentResponseGenerator | None = None,
         mcp_client: Any = None,
         auth_token_provider: Callable[[], str | None] | None = None,
+        knowledge_service: KnowledgeRetrievalService | None = None,
     ) -> None:
         self._generators: dict[SpecialistName, AgentResponseGenerator] = {}
         if generators is not None:
@@ -459,6 +622,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 self._generators.setdefault(name, default_generator)
         self._mcp_client = mcp_client
         self._auth_token_provider = auth_token_provider or get_request_auth_token
+        self._knowledge_service = knowledge_service
 
     async def execute(self, request: SpecialistTaskRequest) -> TaskResult:
         """Execute one specialist task request and return a safe, validated TaskResult."""
@@ -478,15 +642,12 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 evidence=(),
             )
 
+        kb_evidence: tuple[EvidenceRef, ...] = ()
         try:
             system_instruction = build_specialist_system_instruction(
                 request.specialist, request.user_context
             )
             prompt_content = build_specialist_task_prompt(request)
-            generation_request = GenerationRequest(
-                system_instruction=system_instruction,
-                messages=(RoutingMessage(role="human", content=prompt_content),),
-            )
         except Exception:
             return TaskResult(
                 task_id=request.task_id,
@@ -495,6 +656,61 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 safe_error_code=INTERNAL_FAILURE_CODE,
                 evidence=(),
             )
+
+        if request.specialist == "knowledge" and self._knowledge_service is not None:
+            try:
+                trusted_ctx = validate_internal_user_context(request.user_context)
+            except InvalidInternalGraphInputError:
+                return TaskResult(
+                    task_id=request.task_id,
+                    status="failed",
+                    summary=format_safe_error_message("UNAUTHORIZED"),
+                    safe_error_code="UNAUTHORIZED",
+                    evidence=(),
+                )
+            try:
+                kb_result = await self._knowledge_service.retrieve(
+                    request.objective,
+                    user_context=trusted_ctx,
+                    limit=5,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                raw_code = getattr(exc, "code", None)
+                code = (
+                    raw_code
+                    if raw_code
+                    in {
+                        "UNAUTHORIZED",
+                        "FORBIDDEN",
+                        "VALIDATION_ERROR",
+                        "SERVICE_UNAVAILABLE",
+                        "INTERNAL_ERROR",
+                    }
+                    else "SERVICE_UNAVAILABLE"
+                )
+                return TaskResult(
+                    task_id=request.task_id,
+                    status="failed",
+                    summary=format_safe_error_message(code),
+                    safe_error_code=code,
+                    evidence=(),
+                )
+            kb_evidence = tuple(
+                EvidenceRef(
+                    source_type="kb_passage",
+                    identifier=str(p.document_id),
+                    summary=f"{p.title}: {p.content}"[:500],
+                )
+                for p in kb_result.results[:5]
+            )
+            prompt_content = f"{prompt_content}\n\n{format_knowledge_retrieval_context(kb_result)}"
+
+        generation_request = GenerationRequest(
+            system_instruction=system_instruction,
+            messages=(RoutingMessage(role="human", content=prompt_content),),
+        )
 
         try:
             raw_output = await generator.generate(generation_request)
@@ -538,7 +754,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 task_id=request.task_id,
                 status="succeeded",
                 summary=summary,
-                evidence=(),
+                evidence=kb_evidence,
             )
         except Exception:
             return TaskResult(
@@ -554,25 +770,32 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
         request: SpecialistTaskRequest,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        operation_id: str | None = None,
     ) -> TaskResult:
         """Execute an already-generated specialist tool decision through existing MCP policy."""
-        return await self._execute_mcp_tool_call(request, tool_name, arguments)
+        return await self._execute_mcp_tool_call(
+            request,
+            tool_name,
+            arguments,
+            operation_id=operation_id,
+        )
 
     async def _execute_mcp_tool_call(
         self,
         request: SpecialistTaskRequest,
         tool_name: str,
         arguments: dict[str, Any],
+        *,
+        operation_id: str | None = None,
     ) -> TaskResult:
-        """Enforce specialist allowlists, argument validation, refund gate, and auth forwarding."""
+        """Enforce specialist allowlists, argument validation, refund gate, and v4.1 context."""
         allowlist = SPECIALIST_TOOL_ALLOWLISTS.get(request.specialist, frozenset())
         if tool_name not in allowlist:
             return TaskResult(
                 task_id=request.task_id,
                 status="failed",
-                summary=(
-                    f"Specialist '{request.specialist}' is not permitted to invoke '{tool_name}'."
-                ),
+                summary=format_safe_error_message("FORBIDDEN"),
                 safe_error_code="FORBIDDEN",
                 evidence=(),
             )
@@ -586,7 +809,44 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 evidence=(),
             )
 
-        validation_err = _validate_tool_arguments(tool_name, arguments)
+        try:
+            trusted_context = validate_internal_user_context(request.user_context)
+        except InvalidInternalGraphInputError:
+            return TaskResult(
+                task_id=request.task_id,
+                status="failed",
+                summary=format_safe_error_message("UNAUTHORIZED"),
+                safe_error_code="UNAUTHORIZED",
+                evidence=(),
+            )
+
+        call_arguments = dict(arguments)
+        stable_op_id = (
+            operation_id.strip()
+            if isinstance(operation_id, str) and operation_id.strip()
+            else f"{request.task_id}:{tool_name}"
+        )
+        if tool_name in MUTATING_IDEMPOTENT_TOOL_NAMES or tool_name == "issue_refund":
+            explicit_key = (
+                str(call_arguments.get("idempotency_key"))
+                if call_arguments.get("idempotency_key") is not None
+                else None
+            )
+            resolved_idempotency_key = derive_operation_idempotency_key(
+                job_id=get_execution_idempotency_job_id(),
+                operation_id=stable_op_id,
+                explicit_key=explicit_key,
+            )
+            if (
+                tool_name == "issue_refund"
+                and resolved_idempotency_key is not None
+                and not (isinstance(explicit_key, str) and explicit_key.strip())
+            ):
+                call_arguments["idempotency_key"] = resolved_idempotency_key
+        else:
+            resolved_idempotency_key = None
+
+        validation_err = _validate_tool_arguments(tool_name, call_arguments)
         if validation_err is not None:
             return TaskResult(
                 task_id=request.task_id,
@@ -596,8 +856,9 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 evidence=(),
             )
 
+        approval_token = get_request_approval_token()
         if tool_name == "issue_refund":
-            gate_err = _check_refund_gate(arguments)
+            gate_err = _check_refund_gate(call_arguments, approval_token=approval_token)
             if gate_err is not None:
                 code, msg = gate_err.split(": ", 1)
                 return TaskResult(
@@ -607,22 +868,17 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                     safe_error_code=code,
                     evidence=(),
                 )
-
-        auth_token = self._auth_token_provider()
-        if not auth_token:
-            return TaskResult(
-                task_id=request.task_id,
-                status="failed",
-                summary="Authenticated Bearer token is required for MCP tool execution.",
-                safe_error_code="UNAUTHORIZED",
-                evidence=(),
-            )
+            amount_dec = Decimal(str(call_arguments["amount"])).quantize(Decimal("0.01"))
+            call_arguments["amount"] = f"{amount_dec}"
+            if approval_token and amount_dec > REFUND_APPROVAL_THRESHOLD:
+                call_arguments["approval_token"] = approval_token
 
         try:
             mcp_result = await self._mcp_client.call_tool(
                 tool_name,
-                arguments,
-                auth_token=auth_token,
+                call_arguments,
+                user_context=trusted_context,
+                idempotency_key=resolved_idempotency_key,
             )
         except asyncio.CancelledError:
             raise
@@ -630,7 +886,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
             return TaskResult(
                 task_id=request.task_id,
                 status="failed",
-                summary=exc.message,
+                summary=format_safe_error_message(exc.code),
                 safe_error_code=exc.code,
                 evidence=(),
             )
@@ -642,7 +898,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
             return TaskResult(
                 task_id=request.task_id,
                 status="failed",
-                summary=f"MCP tool '{tool_name}' failed due to an internal transport error.",
+                summary=format_safe_error_message(PROVIDER_FAILURE_CODE),
                 safe_error_code=PROVIDER_FAILURE_CODE,
                 evidence=(),
             )
@@ -650,16 +906,27 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
         if not getattr(mcp_result, "success", False) or getattr(mcp_result, "is_error", False):
             err = getattr(mcp_result, "error", None) or {}
             code = str(err.get("code") or PROVIDER_FAILURE_CODE)
-            msg = str(err.get("message") or f"MCP tool '{tool_name}' execution failed.")
             return TaskResult(
                 task_id=request.task_id,
                 status="failed",
-                summary=msg[:MAX_SUMMARY_OUTPUT_LENGTH],
+                summary=format_safe_error_message(code),
                 safe_error_code=code,
                 evidence=(),
             )
 
         data = getattr(mcp_result, "data", None)
+        if tool_name == "search_tickets":
+            try:
+                _normalize_search_tickets_payload(data)
+            except ValueError:
+                logger.warning("Malformed MCP payload returned for search_tickets")
+                return TaskResult(
+                    task_id=request.task_id,
+                    status="failed",
+                    summary=format_safe_error_message(PROVIDER_FAILURE_CODE),
+                    safe_error_code=PROVIDER_FAILURE_CODE,
+                    evidence=(),
+                )
         evidence = _build_mcp_evidence(tool_name, data)
         summary = _format_mcp_success_summary(tool_name, data)
         return TaskResult(

@@ -9,16 +9,17 @@ from __future__ import annotations
 
 import logging
 from typing import Any
+from uuid import UUID
 
 import pytest
 
 from support_agent_orchestrator.application.specialist_executor import (
     SpecialistTaskDispatcher,
-    request_auth_token,
 )
 from support_agent_orchestrator.application.supervisor import (
     SupervisorRoutingError as ApplicationSupervisorRoutingError,
 )
+from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.infrastructure.adapters.mcp_client import ProductionMCPClient
 from support_agent_orchestrator.infrastructure.adapters.mock_mcp import MockMCPClient
 from support_agent_orchestrator.infrastructure.adapters.supervisor_router import (
@@ -73,7 +74,8 @@ class _FailingToolClient:
         name: str,
         arguments: dict[str, Any] | None = None,
         *,
-        auth_token: str,
+        user_context: TrustedUserContext,
+        idempotency_key: str | None = None,
     ) -> Any:
         raise self._exc
 
@@ -88,12 +90,24 @@ class _FailingRouterModel:
         raise RuntimeError("routing provider failure zdump-marker")
 
 
-def _task_request() -> SpecialistTaskRequest:
+def _sample_user_context() -> TrustedUserContext:
+    return TrustedUserContext(
+        id=UUID("11111111-1111-1111-1111-111111111111"),
+        org_id=UUID("22222222-2222-2222-2222-222222222222"),
+        customer_id=UUID("33333333-3333-3333-3333-333333333333"),
+        role="customer",
+        permissions=("ticket.read:own",),
+        authorized_kb_tiers=("public",),
+    )
+
+
+def _task_request(*, user_context: TrustedUserContext | None = None) -> SpecialistTaskRequest:
     return SpecialistTaskRequest(
         task_id="task_1",
         specialist="triage",
         objective="Retrieve the ticket",
         expected_outputs=("Ticket",),
+        user_context=user_context,
     )
 
 
@@ -122,19 +136,22 @@ async def test_unconnected_client_fails_with_application_owned_error() -> None:
     client = ProductionMCPClient(client=MockMCPClient())
 
     with pytest.raises(MCPConnectionError) as exc_info:
-        await client.call_tool("get_ticket_details", {"ticket_id": "TCK-1"}, auth_token="jwt")
+        await client.call_tool(
+            "get_ticket_details",
+            {"ticket_id": "TCK-1"},
+            user_context=_sample_user_context(),
+        )
 
     assert exc_info.value.code == "MCP_UNAVAILABLE"
 
 
-@pytest.mark.parametrize("token", ["", "   "])
-async def test_missing_credential_fails_closed(token: str) -> None:
+async def test_missing_user_context_fails_closed() -> None:
     async with ProductionMCPClient(client=MockMCPClient()) as client:
         with pytest.raises(MCPClientError) as exc_info:
             await client.call_tool(
                 "get_ticket_details",
                 {"ticket_id": "TCK-1"},
-                auth_token=token,
+                user_context=None,  # type: ignore[arg-type]
             )
 
     assert exc_info.value.code == "UNAUTHORIZED"
@@ -146,7 +163,11 @@ async def test_transport_failure_is_translated_without_leaking_details() -> None
     await client.connect()
 
     with pytest.raises(MCPProtocolError) as exc_info:
-        await client.call_tool("get_ticket_details", {"ticket_id": "TCK-1"}, auth_token="jwt-abc")
+        await client.call_tool(
+            "get_ticket_details",
+            {"ticket_id": "TCK-1"},
+            user_context=_sample_user_context(),
+        )
 
     assert exc_info.value.code == "MCP_PROTOCOL_ERROR"
     assert secret not in str(exc_info.value)
@@ -157,7 +178,11 @@ async def test_unknown_tool_is_rejected_after_discovery() -> None:
     async with ProductionMCPClient(client=MockMCPClient()) as client:
         await client.discover_tools()
         with pytest.raises(MCPToolNotFoundError) as exc_info:
-            await client.call_tool("delete_everything", {}, auth_token="jwt")
+            await client.call_tool(
+                "delete_everything",
+                {},
+                user_context=_sample_user_context(),
+            )
 
     assert exc_info.value.code == "NOT_FOUND"
 
@@ -167,12 +192,11 @@ async def test_dispatcher_preserves_application_error_codes() -> None:
         mcp_client=_FailingToolClient(MCPConnectionError("MCP transport is unavailable"))
     )
 
-    with request_auth_token("jwt-abc"):
-        result = await dispatcher.execute_tool_decision(
-            _task_request(),
-            "get_ticket_details",
-            {"ticket_id": "TCK-1"},
-        )
+    result = await dispatcher.execute_tool_decision(
+        _task_request(user_context=_sample_user_context()),
+        "get_ticket_details",
+        {"ticket_id": "TCK-1"},
+    )
 
     assert result.status == "failed"
     assert result.safe_error_code == "MCP_UNAVAILABLE"
@@ -185,12 +209,11 @@ async def test_unexpected_failure_is_contained_and_logged(caplog: pytest.LogCapt
     )
 
     with caplog.at_level(logging.WARNING):
-        with request_auth_token("jwt-abc"):
-            result = await dispatcher.execute_tool_decision(
-                _task_request(),
-                "get_ticket_details",
-                {"ticket_id": "TCK-1"},
-            )
+        result = await dispatcher.execute_tool_decision(
+            _task_request(user_context=_sample_user_context()),
+            "get_ticket_details",
+            {"ticket_id": "TCK-1"},
+        )
 
     assert result.status == "failed"
     assert result.safe_error_code == "PROVIDER_FAILURE"

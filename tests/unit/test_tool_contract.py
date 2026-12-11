@@ -15,33 +15,51 @@ from support_agent_orchestrator.domain.tool_contract import (
 from support_agent_orchestrator.infrastructure.adapters.mcp_client import ProductionMCPClient
 from support_agent_orchestrator.infrastructure.adapters.mock_mcp import MockMCPClient
 
-# `docs/CONTRACTS.md` §6 authoritative inputs.
+# `docs/CONTRACTS.md` v4.1 §7 authoritative inputs.
 CONTRACT_REQUIRED_ARGUMENTS: dict[str, list[str]] = {
     "get_ticket_details": ["ticket_id"],
     "search_tickets": [],
     "create_ticket": [],
     "update_ticket_status": ["ticket_id", "status"],
+    "get_internal_notes": ["ticket_id"],
     "add_internal_note": ["ticket_id", "note"],
+    "add_ticket_message": ["ticket_id", "body"],
     "issue_refund": ["invoice_id", "amount", "reason", "idempotency_key"],
 }
 CONTRACT_ARGUMENTS: dict[str, set[str]] = {
     "get_ticket_details": {"ticket_id"},
     "search_tickets": {"query", "status", "limit"},
-    "create_ticket": {"title", "description", "category", "priority", "customer_id"},
-    "update_ticket_status": {"ticket_id", "status"},
-    "add_internal_note": {"ticket_id", "note"},
+    "create_ticket": {
+        "title",
+        "description",
+        "category",
+        "priority",
+        "customer_id",
+        "idempotency_key",
+    },
+    "update_ticket_status": {"ticket_id", "status", "idempotency_key"},
+    "get_internal_notes": {"ticket_id", "limit", "offset"},
+    "add_internal_note": {"ticket_id", "note", "idempotency_key"},
+    "add_ticket_message": {"ticket_id", "body", "sender_type", "idempotency_key"},
     "issue_refund": {"invoice_id", "amount", "reason", "idempotency_key", "approval_token"},
 }
-# Implementation extensions present in the shipped MCP server but absent from the
-# shared contract text. They are documented in the audit report and are not promoted
-# into the shared contract by this repository.
+# Implementation extensions present in the shipped MCP server.
 EXTENSION_ARGUMENTS: dict[str, set[str]] = {
     "search_tickets": {"priority", "category", "offset"},
     "create_ticket": {"subject", "channel", "product_name", "invoice_id"},
     "update_ticket_status": {"reason"},
 }
 FORBIDDEN_MODEL_VISIBLE_FIELDS = frozenset(
-    {"session_token", "user_context", "auth_token", "authorization", "ctx"}
+    {
+        "session_token",
+        "user_context",
+        "auth_token",
+        "authorization",
+        "ctx",
+        "context",
+        "caller_context",
+        "internal_service_key",
+    }
 )
 
 VALID_ARGUMENTS = [
@@ -54,10 +72,19 @@ VALID_ARGUMENTS = [
             "description": "Download returns HTTP 403",
             "category": "billing",
             "priority": "high",
+            "idempotency_key": "job-1:create-1",
         },
     ),
-    ("update_ticket_status", {"ticket_id": "TCK-1", "status": "resolved"}),
+    (
+        "update_ticket_status",
+        {"ticket_id": "TCK-1", "status": "resolved", "idempotency_key": "job-1:st-1"},
+    ),
+    ("get_internal_notes", {"ticket_id": "TCK-1", "limit": 20, "offset": 0}),
     ("add_internal_note", {"ticket_id": "TCK-1", "note": "Verified with billing team"}),
+    (
+        "add_ticket_message",
+        {"ticket_id": "TCK-1", "body": "Working on this.", "sender_type": "ai_agent"},
+    ),
     (
         "issue_refund",
         {
@@ -89,7 +116,9 @@ def test_tool_names_match_the_shared_contract() -> None:
         "search_tickets",
         "create_ticket",
         "update_ticket_status",
+        "get_internal_notes",
         "add_internal_note",
+        "add_ticket_message",
         "issue_refund",
     )
 
@@ -134,15 +163,17 @@ def test_specialist_allowlists_reference_only_canonical_tools() -> None:
 async def test_mock_and_production_discovery_share_the_production_contract() -> None:
     mock = MockMCPClient()
 
-    discovered = {tool.name: tool.parameters for tool in await mock.list_tools()}
-    assert discovered == {
+    expected_canonical = {
         name: definition.parameters for name, definition in CANONICAL_TOOL_DEFINITIONS.items()
     }
+    raw_discovered = {tool.name: tool.parameters for tool in await mock.list_tools()}
+    assert set(expected_canonical) <= set(raw_discovered)
 
     async with ProductionMCPClient(client=mock) as client:
         schemas = await client.discover_tools()
 
-    assert {schema.name: schema.input_schema for schema in schemas} == discovered
+    # Non-business probes exposed by mock.list_tools() are filtered from LLM-facing discovery.
+    assert {schema.name: schema.input_schema for schema in schemas} == expected_canonical
 
 
 def test_application_module_imports_the_production_contract() -> None:

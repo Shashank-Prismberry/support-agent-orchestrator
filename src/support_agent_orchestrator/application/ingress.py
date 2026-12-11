@@ -15,16 +15,26 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping, Sequence
-from typing import Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Literal, Protocol, runtime_checkable
+from uuid import UUID
 
 from langchain_core.messages import AnyMessage
 from pydantic import ValidationError
 
 from support_agent_orchestrator.application.specialist_executor import request_auth_token
-from support_agent_orchestrator.domain.context import TrustedUserContext
+from support_agent_orchestrator.domain.context import ConversationChannel, TrustedUserContext
 from support_agent_orchestrator.domain.input import InternalGraphInput, create_internal_graph_input
 from support_agent_orchestrator.domain.planning import WorkflowResult
 from support_agent_orchestrator.ports.identity import IdentityResolver
+
+if TYPE_CHECKING:
+    from langgraph.checkpoint.base import BaseCheckpointSaver
+
+    from support_agent_orchestrator.application.session_orchestration import (
+        SessionTurnResult,
+        SessionTurnStatusResult,
+    )
+    from support_agent_orchestrator.ports.memory import ExecutionRecoveryResult
 
 BEARER_SCHEME = "bearer "
 SAFE_IDENTITY_ERROR_MESSAGE = "The caller identity could not be resolved"
@@ -49,11 +59,77 @@ class IdentityResolutionError(RuntimeError):
     """Raised when authoritative identity resolution cannot produce trusted context."""
 
 
+class BackendUnavailableError(RuntimeError):
+    """Raised when an upstream Backend service is unreachable, times out, or returns 5xx."""
+
+
 @runtime_checkable
 class RequestGraphInvoker(Protocol):
     """Minimal async graph contract required by the authenticated ingress boundary."""
 
     async def ainvoke(self, graph_input: InternalGraphInput) -> WorkflowResult: ...
+
+
+@runtime_checkable
+class SessionTurnOrchestrator(Protocol):
+    """Async session-turn contract delegated to by AuthenticatedRequestService and workers."""
+
+    async def handle_turn(
+        self,
+        *,
+        user_context: TrustedUserContext,
+        auth_token: str | None = None,
+        conversation_id: str,
+        request_id: str,
+        message_text: str,
+        conversation_channel: ConversationChannel = "customer",
+        ticket_id: str | None = None,
+        job_id: str | None = None,
+    ) -> SessionTurnResult: ...
+
+    async def recover_abandoned_turn(
+        self,
+        *,
+        user_context: TrustedUserContext,
+        conversation_id: str,
+        execution_id: UUID,
+        checkpointer: BaseCheckpointSaver | None = None,
+        lease_ttl_seconds: float = ...,
+        conversation_channel: ConversationChannel | None = None,
+    ) -> ExecutionRecoveryResult: ...
+
+    async def resume_recovered_turn(
+        self,
+        *,
+        user_context: TrustedUserContext,
+        conversation_id: str,
+        execution_id: UUID,
+        lease_owner: str,
+        auth_token: str | None = None,
+        resume_value: object = None,
+        conversation_channel: ConversationChannel | None = None,
+    ) -> SessionTurnResult: ...
+
+    async def submit_refund_decision(
+        self,
+        *,
+        user_context: TrustedUserContext,
+        conversation_id: str,
+        execution_id: UUID,
+        decision: Literal["approved", "rejected"],
+        auth_token: str | None = None,
+        approval_token: str | None = None,
+        conversation_channel: ConversationChannel | None = None,
+    ) -> SessionTurnResult: ...
+
+    async def get_turn_status(
+        self,
+        *,
+        user_context: TrustedUserContext,
+        conversation_id: str,
+        execution_id: UUID,
+        conversation_channel: ConversationChannel | None = None,
+    ) -> SessionTurnStatusResult: ...
 
 
 def extract_bearer_token(authorization: str | None) -> str:
@@ -113,9 +189,73 @@ class AuthenticatedRequestService:
         *,
         identity_resolver: IdentityResolver,
         graph: RequestGraphInvoker,
+        session_orchestrator: SessionTurnOrchestrator | None = None,
     ) -> None:
         self._identity_resolver = identity_resolver
         self._graph = graph
+        self._session_orchestrator = session_orchestrator
+
+    async def handle_session_turn(
+        self,
+        *,
+        authorization: str | None,
+        conversation_id: str,
+        request_id: str,
+        message_text: str,
+    ) -> object:
+        """Authenticate the caller and delegate one turn to SessionOrchestrationService."""
+        if self._session_orchestrator is None:
+            raise RuntimeError("SessionOrchestrationService is not configured on ingress")
+        token = extract_bearer_token(authorization)
+        user_context = await self._resolve_identity(token)
+        return await self._session_orchestrator.handle_turn(
+            user_context=user_context,
+            auth_token=token,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            message_text=message_text,
+        )
+
+    async def submit_refund_decision(
+        self,
+        *,
+        authorization: str | None,
+        conversation_id: str,
+        execution_id: UUID,
+        decision: Literal["approved", "rejected"],
+        approval_token: str | None = None,
+    ) -> object:
+        """Authenticate the caller and submit an HITL refund approval or rejection."""
+        if self._session_orchestrator is None:
+            raise RuntimeError("SessionOrchestrationService is not configured on ingress")
+        token = extract_bearer_token(authorization)
+        user_context = await self._resolve_identity(token)
+        return await self._session_orchestrator.submit_refund_decision(
+            user_context=user_context,
+            conversation_id=conversation_id,
+            execution_id=execution_id,
+            decision=decision,
+            auth_token=token,
+            approval_token=approval_token,
+        )
+
+    async def get_execution_status(
+        self,
+        *,
+        authorization: str | None,
+        conversation_id: str,
+        execution_id: UUID,
+    ) -> object:
+        """Authenticate caller and return scoped execution status."""
+        if self._session_orchestrator is None:
+            raise RuntimeError("SessionOrchestrationService is not configured on ingress")
+        token = extract_bearer_token(authorization)
+        user_context = await self._resolve_identity(token)
+        return await self._session_orchestrator.get_turn_status(
+            user_context=user_context,
+            conversation_id=conversation_id,
+            execution_id=execution_id,
+        )
 
     async def handle(
         self,
@@ -137,7 +277,7 @@ class AuthenticatedRequestService:
     async def _resolve_identity(self, token: str) -> TrustedUserContext:
         try:
             resolved = await self._identity_resolver.resolve(token)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, BackendUnavailableError):
             raise
         except Exception:
             raise IdentityResolutionError(SAFE_IDENTITY_ERROR_MESSAGE) from None

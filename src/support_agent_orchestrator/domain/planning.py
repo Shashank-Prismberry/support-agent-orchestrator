@@ -17,17 +17,25 @@ from support_agent_orchestrator.domain.state import AgentState
 
 if TYPE_CHECKING:
     from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
-    from support_agent_orchestrator.domain.execution import DagExecutionState
+    from support_agent_orchestrator.domain.execution import DagExecutionState, TaskResult
 
     _DagExecutionField = DagExecutionState | None
     _AggregatedOutcomeField = AggregatedExecutionOutcome | None
+    _TaskResultField = TaskResult | None
 else:
     _DagExecutionField = object | None
     _AggregatedOutcomeField = object | None
+    _TaskResultField = object | None
 
 PlanningDisposition = Literal["ready", "clarification_required", "unsupported"]
 WorkflowDisposition = Literal[
-    "conversational", "quick", "context", "ready", "clarification_required", "unsupported"
+    "conversational",
+    "quick",
+    "context",
+    "ready",
+    "clarification_required",
+    "unsupported",
+    "waiting_for_approval",
 ]
 SpecialistName = Literal["triage", "knowledge", "billing"]
 
@@ -128,6 +136,8 @@ class WorkflowResult(_PlanningModel):
     clarification_question: ClarificationQuestion | None = None
     dag_execution: _DagExecutionField = None
     aggregated_outcome: _AggregatedOutcomeField = None
+    last_task_result: _TaskResultField = None
+    interrupt_payload: dict[str, object] | None = None
 
     @field_validator("dag_execution")
     @classmethod
@@ -152,6 +162,18 @@ class WorkflowResult(_PlanningModel):
                 raise ValueError(
                     f"aggregated_outcome must be an AggregatedExecutionOutcome instance, "
                     f"got {type(value).__name__}"
+                )
+        return value
+
+    @field_validator("last_task_result")
+    @classmethod
+    def _validate_last_task_result_type(cls, value: object) -> object:
+        if value is not None:
+            from support_agent_orchestrator.domain.execution import TaskResult
+
+            if not isinstance(value, TaskResult):
+                raise ValueError(
+                    f"last_task_result must be a TaskResult instance, got {type(value).__name__}"
                 )
         return value
 

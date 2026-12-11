@@ -82,15 +82,6 @@ class PostgresAtomicRequestAcceptor:
                     message_id = uuid4()
 
                     await session.execute(
-                        insert(session_messages).values(
-                            message_id=message_id,
-                            org_id=scope.org_id,
-                            user_id=scope.user_id,
-                            conversation_id=scope.conversation_id,
-                            content=request.message,
-                        )
-                    )
-                    await session.execute(
                         insert(executions).values(
                             execution_id=execution_id,
                             org_id=scope.org_id,
@@ -98,6 +89,17 @@ class PostgresAtomicRequestAcceptor:
                             conversation_id=scope.conversation_id,
                             status="accepted",
                             dispatch_eligible=True,
+                        )
+                    )
+                    await session.execute(
+                        insert(session_messages).values(
+                            message_id=message_id,
+                            org_id=scope.org_id,
+                            user_id=scope.user_id,
+                            conversation_id=scope.conversation_id,
+                            role="human",
+                            execution_id=execution_id,
+                            content=request.message,
                         )
                     )
 

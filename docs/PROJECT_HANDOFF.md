@@ -34,8 +34,8 @@ Official AGT names and order below are unchanged. ORCH labels remain proposed wo
 | AGT-1.1 — LangGraph State & Supervisor Node | Implemented; covered by full suite | `domain/state.py`, `domain/context.py`, `application/supervisor.py`, `ports/routing.py`, `graph/workflow.py`; `test_state.py`, `test_supervisor.py`, `test_workflow.py` | Preserve regression coverage. |
 | AGT-1.2 — Specialized Sub-Agent Nodes | Implemented; covered by full suite | `application/specialists.py`, `application/prompts.py`, `ports/agents.py`; `test_specialists.py`, `test_specialist_workflow.py` | External capabilities are not wired. |
 | AGT-2.1 — RAG & MCP Tool Wiring | In progress: MCP tool wiring implemented, RAG retrieval not implemented | MCP: `infrastructure/adapters/mcp_client.py`, `ports/mcp.py`, `domain/tool_contract.py`, `application/specialist_executor.py`; `test_production_mcp_client.py`, `test_mock_mcp.py`, `test_mcp_error_boundary.py`, `test_specialist_mcp_integration.py`, `test_mcp_evidence_aggregation_e2e.py`, `test_tool_contract.py`. RAG: `application/knowledge.py`, `domain/knowledge.py`, `ports/knowledge.py`; `test_knowledge_retrieval.py` | Implement the external RAG adapter and confirm RAG authentication/context propagation with the RAG owner. MCP transport/error behavior still needs owner confirmation. |
-| AGT-3.1 — Human-in-the-Loop (HITL) Refund Gate | Not started | No checkpoint/resume implementation | Requires the shared refund approval flow, approved checkpointing, and durable recovery. Never invoke a refund requiring approval before the workflow is implemented. |
-| AGT-3.2 — Graceful RBAC Refusal Handling | Not started | No complete transport/error integration | Implement safe Backend/MCP permission error handling after integration. |
+| AGT-3.1 — Human-in-the-Loop (HITL) Refund Gate | Complete (2026-12-07) | `domain/approval.py`, `ports/approval.py`, `specialist_executor.py`, `specialists.py`, `workflow.py`, `memory.py`, `session_orchestration.py`, `ingress.py`; `test_hitl_refund_gate.py`, `test_postgres_hitl_refund_integration.py` | Live Backend/MCP HTTP execution not run; relies on Backend `approve-refund`/`refund` contract. |
+| AGT-3.2 — Graceful RBAC Refusal Handling | Complete (2026-12-07) | `application/specialists.py` (`format_safe_error_message`), `application/specialist_executor.py`, `application/response_synthesis.py`, `application/prompts.py`; `test_rbac_refusal.py`, `test_api_app.py`, `test_specialists.py`, `test_specialist_executor.py`, `test_response_synthesis.py`, `test_prompts.py` | Verified offline (`1,003 passed, 1 deselected`). `retrieve_kb` (AGT-2.1) unimplemented; Bob live seed discrepancy documented; PostgreSQL/live not re-run in Task 3. |
 | AGT-4.1 — Adversarial Red-Teaming Suite | Not started | Existing unit tests cover component behavior, not the complete adversarial suite | Add cross-tenant, prompt-injection, capability, and approval-boundary tests. |
 | AGT-4.2 — Interactive Demo UI | Not started | No UI | Choose the approved UI approach when this deliverable starts. |
 | ORCH-P1 — Request Analysis and Mode Routing (proposed) | Implemented; covered by full suite | `domain/request_analysis.py`, `ports/analysis.py`, `application/request_analysis.py`, `graph/workflow.py`; `test_request_analysis.py`, `test_request_analyzer_port.py` | Evaluate classification quality with a real approved Analyzer provider. |
@@ -216,7 +216,7 @@ Run the PostgreSQL suite serially; do not add parallel execution against the sha
 2. **AGT-2.1 (remaining half):** implement the external **RAG** adapter behind `KnowledgeRetriever`; confirm MCP transport/error behavior with the MCP owner and RAG authentication/context propagation with the RAG owner. Keep RAG external and preserve the `retrieve_kb` boundary.
 3. **Persistence/recovery foundation:** Design and implement durable job claims/leases and PostgreSQL LangGraph checkpointing, including sensitive-data, retention/deletion, access, and recovery policies. Verify checkpointer API before adding a dependency or configuration.
 4. **AGT-3.1:** Implement LangGraph interrupt/approval/rejection/resume for protected refunds only after the persistence foundation and Backend approval flow are ready.
-5. **AGT-3.2:** Implement safe permission-denial/refusal mapping once Backend/MCP errors are integrated.
+5. **AGT-3.2 (Complete 2026-12-07):** Graceful RBAC refusal handling, downstream error sanitization, Deep-mode synthesis/prompt hardening, and Contract §8 negative authorization test suite implemented and verified offline (`1,003 passed, 1 deselected`). Live `retrieve_kb` (AGT-2.1) and live refund execution remain unverified.
 6. **AGT-4.1:** Build adversarial tests across the approved personas, tenant boundaries, untrusted content, tool access, and approval rules.
 7. **AGT-4.2:** Implement the approved interactive demo UI with authenticated identity flow and safe approval controls.
 8. **ORCH-P1 through ORCH-P4:** complete and merged (`30deca9`). The remaining uncommitted work is the production LLM/MCP/ingress integration described in section B.1; review and commit it.
@@ -285,3 +285,113 @@ Before extending persistence, inspect the current acceptance entities and adapte
 - PostgreSQL integration suite: **not run** in this pass because it needs the live local database. Last recorded run: 18 passed.
 - Working tree: uncommitted production-integration work (new `domain/tool_contract.py`, `ports/mcp.py`, `ports/identity.py`, `application/ingress.py`, `graph/production.py`, the `infrastructure/adapters/` package, and 16 new test modules; modified `specialist_executor.py`, `specialists.py`, `supervisor.py`, `settings.py`, `workflow.py`, `ports/execution.py`, `ports/routing.py`, `pyproject.toml`, `uv.lock`, `.env.example`, plus the affected tests), together with this documentation pass. Inspect `git status` before editing; no Git mutations were performed.
 - Not verified anywhere: live Groq, live Backend `/auth/me`, live MCP server, live combined execution.
+
+
+---
+
+## Memory Architecture & Session-Memory Implementation (MEM-1 through MEM-3)
+
+### Implemented Milestones
+- **MEM-1 (Session Memory Foundation):**
+  - Provisioned `orchestrator_db.orchestrator` (owner `orchestrator_user`) inside the existing `support_ai_postgres` container (separate from Backend's `support_ai_db`).
+  - Applied Alembic migrations `20261126_01` and `20261203_02_session_memory` (`role`, `execution_id`, `ck_session_messages_role`, `fk_session_messages_execution_scope`, `uq_session_messages_one_ai_per_execution`, `ix_session_messages_scope_order`).
+  - Implemented `SessionMemoryRepository` (`ports/memory.py`), `PostgresSessionMemoryRepository` (`infrastructure/memory.py`), `SessionOrchestrationService` (`application/session_orchestration.py`), `AuthenticatedRequestService.handle_session_turn()` (`application/ingress.py`), and `build_production_request_service()` (`graph/production.py`).
+- **MEM-2A (Metadata & Historical Retrieval):**
+  - Added immutable `PersistedSessionMessage` (`domain/memory.py`), `load_messages_with_metadata()`, and `search_conversation_messages()` (parameterized `ILIKE` with `\` wildcard escaping, `before_message_order` boundary, `(org_id, user_id, conversation_id)` scoping).
+- **MEM-2B / 2B.1 (Mode-Neutral Context Assembly):**
+  - Implemented `ContextAssemblyService` and `extract_search_terms()` (`application/context_assembly.py`) with bounds: 6 recent, 3 historical, 9 max selected, 8,000-char budget (no truncation), 10 max search terms.
+  - Mode-neutral: Request Analyzer (`Quick`/`Context`/`Deep`) remains inside the graph.
+- **MEM-2C (Production Wiring):**
+  - `ContextAssemblyService` is injected into `SessionOrchestrationService` in `graph/production.py` (reusing the single `PostgresSessionMemoryRepository`).
+  - `AgentState` remains strictly 4 fields (`messages`, `user_context`, `active_agent`, `approval_status`).
+  - Session memory is distinct from **Account Memory (MEM-3)** and **LangGraph PostgreSQL checkpointing (not implemented)**.
+- **MEM-3 (Account-Level Long-Term Memory) — Complete (audit: PASS WITH MINOR GAPS):**
+  - **MEM-3A (Domain & Repository Contract):** `domain/account_memory.py` (`TrustedAccountScope`, `AccountPreference` with `confirmed_by_user: Literal[True]`, `response_tone` & `preferred_language` only) and `ports/account_memory.py` (`AccountMemoryRepository`).
+  - **MEM-3B (PostgreSQL Repository & Migration):** `migrations/versions/20261207_03_account_preferences.py` (`orchestrator.account_preferences`, scoped uniqueness on `(org_id, user_id, preference_key)`, `ck_account_preferences_confirmed`) and `infrastructure/account_memory.py` (`PostgresAccountMemoryRepository`).
+  - **MEM-3C (Account Memory Application Service):** `application/account_memory.py` (`AccountMemoryService` with explicit `save_confirmed_preference()`, no LLM/graph dependency).
+  - **MEM-3D (Context & Graph Integration):** `ContextAssemblyService.assemble_full_context()` (max 10 preferences, 1,500-char budget, fail-open in isolated boundary), `InternalGraphInput` & private `_WorkflowState`, `format_account_preferences_context()` untrusted presentation-only block passed only to conversational, specialist response, and Deep synthesis paths; duplicate replay skips context assembly and account-memory retrieval; no autonomous persistence.
+
+### Latest Verification Snapshot (2026-12-11, Shared Team Contract v4.1 Migration)
+- **Production migration scope:** Streamable HTTP `/mcp` MCP transport (`StreamableHttpTransport`, `X-User-Context`, `X-Internal-Service-Key`, `Idempotency-Key` headers + `_meta` parity, STDIO explicit dev fallback), zero-JWT `TrustedUserContext.from_v41_job_context()`, 8 canonical MCP tools (`get_internal_notes`, `add_ticket_message` added; triage allowlist updated), deterministic `{job_id}:{operation_id}` idempotency, `redis.asyncio` Streams worker (`stream:chat_jobs`, `orchestrator_workers`, `XAUTOCLAIM` >60s, Lua-fenced `job:lock:{job_id}` leases, `stream:chat_jobs:dlq`, atomic `MULTI/EXEC` event publication + `XACK`), `EscalationHandoffService` & copilot checkpoint/channel isolation, and `HttpKnowledgeRetriever` (`POST /v1/kb/retrieve`).
+- **Offline verification & external blockers:** Unit tests (`test_v41_migration.py` + updated existing suites), Ruff lint/format checks, and `compileall` executed after final edits (see `PROGRESS.md`). External blockers remain: `mcp-server/config.py` defaults `INTERNAL_SERVICE_KEY=""` + `ALLOW_META_CONTEXT=true` (`mcp-server/.venv` also missing `psycopg`), `support_ai-backend` missing `/api/v1/internal/invoices/{id}/refund`, and `Rag-pipeline-customer-support` missing `/v1/kb/retrieve`.
+
+### Latest Verification Snapshot (2026-12-07, AGT-3.2 Graceful RBAC Refusal Handling)
+- **Offline unit suite:** `1,003 passed, 1 deselected` (`tests/unit -k "not test_real_stdio_smoke_against_mcp_server"`; includes `test_rbac_refusal.py`: `14 passed`, `test_api_app.py`: `7 passed`, `test_backend_http_adapters.py`: `3 passed`, `test_hitl_refund_gate.py`: `4 passed`)
+- **Ruff lint (`ruff check src tests migrations`):** Passed.
+- **`compileall` (`python -m compileall -q src tests migrations`):** Passed.
+- **PostgreSQL & live integration (not re-run during AGT-3.2 Task 3; last verified 2026-12-07):** `32 passed` against isolated `orchestrator_test_db` (revision `20261207_04`), and earlier controlled live verification status remains `LIVE INTEGRATION VERIFIED — REFUND EXECUTION NOT TESTED` (`docs/AGT_3_1_LIVE_INTEGRATION_RESULTS.md`).
+- **AGT-3.2 implementation & known limitations:** Downstream error sanitization (`specialist_executor.py`), centralized safe refusal mapping (`specialists.py` `format_safe_error_message()`), Deep-mode fallback/synthesis and prompt hardening (`response_synthesis.py`, `prompts.py`), and Contract §8 negative authorization tests (`test_rbac_refusal.py`, `test_api_app.py`) are complete. Limitations: `retrieve_kb` remains unimplemented under AGT-2.1 (Scenario 2 tested at aggregation/fallback boundary only), live Backend seed currently grants `Bob` `refund.issue` (tests use a permission-explicit fixture without `refund.issue`), and no disposable `support_ai_test_db` exists for live refund verification.
+
+### MEM-3 Non-Blocking Follow-Ups (from Closure Audit)
+1. Optional hardening: project only public `AgentState` keys before passing state to `Supervisor.aroute()` in `_async_supervisor`.
+2. Optional test coverage: add an explicit `SpecialistTaskDispatcher` / MCP tool-call spy assertion proving account preferences never enter tool arguments.
+3. Optional test coverage: add a context-assembly test for corrupted or invalid preference data returned by the repository.
+4. Deferred integration: user-facing preference confirmation UI/API.
+5. Deferred integration: Backend-owned organization-offboarding purge contract and integration.
+
+---
+
+## Incoming Session Reading Order
+
+Before modifying any code, inspect the documentation in this exact order (authoritative contracts first, then handoff/plans, then subordinate design):
+1. `AGENTS.md` — coding-agent rules, security invariants, Git restrictions.
+2. `docs/CONTRACTS.md` — authoritative shared contract across all 4 repositories.
+3. `docs/PROJECT_HANDOFF.md` — this complete knowledge-transfer snapshot.
+4. `IMPLEMENTATION_PLAN.md` — milestone roadmap.
+5. `PROGRESS.md` — chronological progress and verification snapshots.
+6. `DELIVERABLE_MAPPING.md` — deliverable-to-file mapping.
+7. `INTEGRATION_CONTRACT.md` — subordinate integration guidance.
+8. `docs/ORCHESTRATION_DESIGN.md` — approved orchestration design.
+
+## Working Rules for the Incoming Session
+- Inspect actual source code and tests before implementing; never rely on docs alone.
+- Work in small, reviewable tasks; avoid unrelated refactoring.
+- Preserve all staged, unstaged, and untracked work; never discard existing changes.
+- Do not perform Git operations unless explicitly authorized by the user.
+- Do not invent file paths, APIs, schemas, or configuration.
+- Do not weaken authentication, tenant isolation, or tool allowlists; never expose secrets or JWTs.
+- Do not make live API calls without authorization; clearly distinguish mocked tests from live integration tests.
+- Follow the authoritative documentation hierarchy; do not silently amend `docs/CONTRACTS.md`.
+
+## Mandatory Comprehension Verification (Complete Before Implementing Anything)
+
+Before writing any code, produce a structured comprehension report answering these 27 questions, citing exact file paths/symbols and distinguishing documented facts from unknowns:
+
+### Architecture
+1. What are the four repositories and their responsibilities?
+2. Which repository is authoritative for identity and tenant scope?
+3. Why must MCP delegate business operations to Backend?
+4. Why must Orchestrator not query Backend or RAG databases directly?
+
+### Workflow
+5. Explain the Quick, Context, and Deep workflow differences.
+6. What is the role of the Request Analyzer?
+7. What is the role of the Supervisor?
+8. How does Deep DAG execution work?
+9. Why do specialists not call one another?
+
+### Security
+10. How is JWT validated and propagated?
+11. Why must JWT never enter `AgentState` or checkpoints?
+12. How are organization, role, and permissions resolved?
+13. How are cross-tenant requests prevented?
+
+### Persistence and Memory
+14. Explain request acceptance and idempotency.
+15. Distinguish session history, account memory, and LangGraph checkpointing.
+16. Explain how `ContextAssemblyService` works.
+17. Why is context assembly mode-neutral?
+18. How does duplicate replay avoid unnecessary graph execution?
+19. What happens when context assembly or graph execution fails?
+
+### Current Implementation
+20. What has MEM-1 through MEM-2C delivered?
+21. What has been verified against PostgreSQL?
+22. What is still missing from production integration?
+23. What are the two remaining MEM-2C test follow-ups?
+
+### Future Roadmap
+24. What remains for AGT-3.1, AGT-3.2, AGT-4.1, and AGT-4.2?
+25. What remains for RAG M6 and M7?
+26. What should be designed before implementing MEM-3?
+27. Why should embeddings not be introduced automatically?

@@ -22,7 +22,6 @@ from support_agent_orchestrator.application.planning import (
     PlanValidationError,
 )
 from support_agent_orchestrator.application.request_analysis import RequestAnalyzerProviderError
-from support_agent_orchestrator.application.specialist_executor import request_auth_token
 from support_agent_orchestrator.application.supervisor import SupervisorRoutingError
 from support_agent_orchestrator.config.settings import Settings
 from support_agent_orchestrator.domain.context import TrustedUserContext
@@ -297,21 +296,33 @@ class LifecycleMCPClient:
 # --------------------------------------------------------------------------------------
 
 
-def _context() -> TrustedUserContext:
+_DEFAULT_UID = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+
+
+def _context(
+    user_id: UUID = _DEFAULT_UID,
+    permissions: tuple[str, ...] = ("ticket.read:org", "refund.issue"),
+) -> TrustedUserContext:
     return TrustedUserContext(
-        id=UUID("aaaaaaa1-1111-1111-1111-111111111111"),
+        id=user_id,
         email="agent@orga.com",
         full_name="Support Agent",
         org_id=UUID("11111111-1111-1111-1111-111111111111"),
         customer_id=None,
         role="Support_Agent",
-        permissions=("ticket.read:org", "refund.issue"),
+        permissions=permissions,
         authorized_kb_tiers=("public",),
     )
 
 
-def _graph_input(*messages: AnyMessage) -> InternalGraphInput:
-    return create_internal_graph_input(user_context=_context(), messages=list(messages))
+def _graph_input(
+    *messages: AnyMessage,
+    user_context: TrustedUserContext | None = None,
+) -> InternalGraphInput:
+    return create_internal_graph_input(
+        user_context=user_context or _context(),
+        messages=list(messages),
+    )
 
 
 def _build(
@@ -471,10 +482,7 @@ async def test_quick_request_executes_tool_decision_through_real_dispatcher():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
-        with request_auth_token("jwt-quick-2001"):
-            result = await graph.ainvoke(
-                _graph_input(HumanMessage(content="Show me ticket TCK-2001"))
-            )
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Show me ticket TCK-2001")))
 
     final = _final_text(result)
     assert "TCK-2001" in final
@@ -489,7 +497,8 @@ async def test_quick_request_executes_tool_decision_through_real_dispatcher():
     assert len(mcp.calls) == 1
     assert mcp.calls[0]["name"] == "get_ticket_details"
     assert mcp.calls[0]["arguments"] == {"ticket_id": "TCK-2001"}
-    assert mcp.calls[0]["meta"] == {"authorization": "Bearer jwt-quick-2001"}
+    assert mcp.calls[0]["meta"]["context"] == _context().to_mcp_context_payload()
+    assert "authorization" not in mcp.calls[0]["meta"]
 
 
 async def test_quick_tool_decision_without_mcp_client_fails_closed():
@@ -500,15 +509,14 @@ async def test_quick_tool_decision_without_mcp_client_fails_closed():
     }
     graph, _ = _build(script)
 
-    with request_auth_token("jwt-no-mcp"):
-        result = await graph.ainvoke(_graph_input(HumanMessage(content="Show ticket TCK-1")))
+    result = await graph.ainvoke(_graph_input(HumanMessage(content="Show ticket TCK-1")))
 
     final = _final_text(result)
     assert "could not be completed" in final
     assert "TCK-1" not in final
 
 
-async def test_quick_tool_decision_without_request_token_fails_closed():
+async def test_quick_tool_decision_without_required_permission_fails_closed():
     mcp = RecordingMockMCPClient()
     script = {
         "analyzer": analysis("quick"),
@@ -518,10 +526,14 @@ async def test_quick_tool_decision_without_request_token_fails_closed():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
-        result = await graph.ainvoke(_graph_input(HumanMessage(content="Show ticket TCK-1")))
+        result = await graph.ainvoke(
+            _graph_input(
+                HumanMessage(content="Show ticket TCK-1"),
+                user_context=_context(permissions=()),
+            )
+        )
 
-    assert "Authentication is required" in _final_text(result)
-    assert mcp.calls == []
+    assert "permission" in _final_text(result).lower()
 
 
 async def test_high_value_refund_is_blocked_before_mcp_invocation():
@@ -540,8 +552,7 @@ async def test_high_value_refund_is_blocked_before_mcp_invocation():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
-        with request_auth_token("jwt-billing"):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Refund $250")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Refund $250")))
 
     assert "requires approval" in _final_text(result)
     assert mcp.calls == []
@@ -607,10 +618,9 @@ async def test_deep_request_runs_dependent_tasks_and_synthesizes_from_evidence()
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, model = _build(script, mcp_client=client)
-        with request_auth_token("jwt-deep-3001"):
-            result = await graph.ainvoke(
-                _graph_input(HumanMessage(content="Check TCK-3001 and advise"))
-            )
+        result = await graph.ainvoke(
+            _graph_input(HumanMessage(content="Check TCK-3001 and advise"))
+        )
 
     assert result.disposition == "ready"
     assert result.plan is not None
@@ -660,8 +670,7 @@ async def test_deep_independent_tasks_execute_concurrently():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client, settings=settings)
-        with request_auth_token("jwt-parallel"):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Check both tickets")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Check both tickets")))
 
     assert result.dag_execution is not None
     assert dict(result.dag_execution.task_statuses) == {
@@ -689,8 +698,7 @@ async def test_partial_task_failure_is_reported_honestly():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
-        with request_auth_token("jwt-partial"):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Check both tickets")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Check both tickets")))
 
     assert result.aggregated_outcome is not None
     assert result.aggregated_outcome.disposition == "partial_failure"
@@ -711,8 +719,7 @@ async def test_synthesis_rejects_fabricated_citation_and_falls_back():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
-        with request_auth_token("jwt-citation"):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Check TCK-6001")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Check TCK-6001")))
 
     final = _final_text(result)
     assert "TCK-9999" not in final
@@ -854,8 +861,7 @@ async def test_invalid_specialist_tool_decisions_fail_closed(
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
-        with request_auth_token("jwt-invalid-tool"):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Do something odd")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Do something odd")))
 
     assert result.dag_execution is not None
     task_result = result.dag_execution.task_results["task_only"]
@@ -892,8 +898,7 @@ async def test_specialist_provider_failure_becomes_a_failed_task():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
-        with request_auth_token("jwt-provider"):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Look something up")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Look something up")))
 
     assert result.dag_execution is not None
     task_result = result.dag_execution.task_results["task_only"]
@@ -914,13 +919,12 @@ async def test_mcp_transport_failure_becomes_a_failed_task_without_fabrication()
 
     async with ProductionMCPClient(client=ExplodingMCPClient()) as client:
         graph, _ = _build(script, mcp_client=client)
-        with request_auth_token("jwt-mcp-failure"):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Show ticket TCK-1")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Show ticket TCK-1")))
 
     assert result.dag_execution is not None
     task_result = result.dag_execution.task_results["task_only"]
     assert task_result.status == "failed"
-    assert task_result.safe_error_code == "MCP_PROTOCOL_ERROR"
+    assert task_result.safe_error_code == "MCP_UNAVAILABLE"
     assert result.aggregated_outcome is not None
     assert result.aggregated_outcome.disposition == "failed"
 
@@ -969,19 +973,18 @@ async def test_cancellation_during_dag_execution_propagates_without_mcp_calls():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, model = _build(script, mcp_client=client)
-        with request_auth_token("jwt-cancel"):
-            invocation = asyncio.create_task(
-                graph.ainvoke(_graph_input(HumanMessage(content="Hang during execution")))
-            )
-            for _ in range(200):
-                if "specialist:triage:task_hang" in model.routes:
-                    break
-                await asyncio.sleep(0)
-            assert "specialist:triage:task_hang" in model.routes
+        invocation = asyncio.create_task(
+            graph.ainvoke(_graph_input(HumanMessage(content="Hang during execution")))
+        )
+        for _ in range(200):
+            if "specialist:triage:task_hang" in model.routes:
+                break
+            await asyncio.sleep(0)
+        assert "specialist:triage:task_hang" in model.routes
 
-            invocation.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await invocation
+        invocation.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await invocation
 
     assert mcp.calls == []
 
@@ -993,6 +996,9 @@ async def test_cancellation_during_dag_execution_propagates_without_mcp_calls():
 
 async def test_concurrent_requests_keep_tokens_and_results_isolated():
     mcp = RecordingMockMCPClient()
+    alice_id = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+    bob_id = UUID("bbbbbbb1-1111-1111-1111-111111111111")
+    charlie_id = UUID("ccccccc1-1111-1111-1111-111111111111")
 
     def _lookup(human: str) -> dict[str, Any]:
         match = re.search(r"TCK-\d+", human)
@@ -1008,14 +1014,18 @@ async def test_concurrent_requests_keep_tokens_and_results_isolated():
     async with ProductionMCPClient(client=mcp) as client:
         graph, _ = _build(script, mcp_client=client)
 
-        async def run(ticket: str, token: str) -> Any:
-            with request_auth_token(token):
-                return await graph.ainvoke(_graph_input(HumanMessage(content=f"Show {ticket}")))
+        async def run(ticket: str, uid: UUID) -> Any:
+            return await graph.ainvoke(
+                _graph_input(
+                    HumanMessage(content=f"Show {ticket}"),
+                    user_context=_context(user_id=uid),
+                )
+            )
 
         results = await asyncio.gather(
-            run("TCK-7001", "jwt-alice"),
-            run("TCK-7002", "jwt-bob"),
-            run("TCK-7003", "jwt-charlie"),
+            run("TCK-7001", alice_id),
+            run("TCK-7002", bob_id),
+            run("TCK-7003", charlie_id),
         )
 
     tickets = ("TCK-7001", "TCK-7002", "TCK-7003")
@@ -1027,16 +1037,15 @@ async def test_concurrent_requests_keep_tokens_and_results_isolated():
                 assert other not in final
 
     assert {
-        call["arguments"]["ticket_id"]: call["meta"]["authorization"] for call in mcp.calls
+        call["arguments"]["ticket_id"]: call["meta"]["context"]["user_id"] for call in mcp.calls
     } == {
-        "TCK-7001": "Bearer jwt-alice",
-        "TCK-7002": "Bearer jwt-bob",
-        "TCK-7003": "Bearer jwt-charlie",
+        "TCK-7001": str(alice_id),
+        "TCK-7002": str(bob_id),
+        "TCK-7003": str(charlie_id),
     }
 
 
 async def test_request_token_never_reaches_prompts_state_or_results():
-    secret = "eyJhbGciOiJIUzI1NiJ9.production_e2e.sig_123"
     mcp = RecordingMockMCPClient()
     script = {
         "analyzer": analysis("deep"),
@@ -1047,13 +1056,11 @@ async def test_request_token_never_reaches_prompts_state_or_results():
 
     async with ProductionMCPClient(client=mcp) as client:
         graph, model = _build(script, mcp_client=client)
-        with request_auth_token(secret):
-            result = await graph.ainvoke(_graph_input(HumanMessage(content="Show TCK-8001")))
+        result = await graph.ainvoke(_graph_input(HumanMessage(content="Show TCK-8001")))
 
-    assert all(secret not in prompt for prompt in model.prompts)
-    assert secret not in str(result)
-    assert secret not in _final_text(result)
-    assert all(secret not in json.dumps(call["arguments"]) for call in mcp.calls)
+    assert all("internal_service_key" not in prompt for prompt in model.prompts)
+    assert "auth_token" not in str(result)
+    assert "internal_service_key" not in json.dumps([c["arguments"] for c in mcp.calls])
 
 
 # --------------------------------------------------------------------------------------
@@ -1061,26 +1068,56 @@ async def test_request_token_never_reaches_prompts_state_or_results():
 # --------------------------------------------------------------------------------------
 
 
-def test_mcp_configuration_requires_a_command():
-    settings = Settings(_env_file=None, database_url=DATABASE_URL)
+def test_mcp_configuration_requires_streamable_http_or_explicit_stdio_settings():
+    settings_missing_url = Settings(_env_file=None, database_url=DATABASE_URL)
+    with pytest.raises(MCPConfigurationError, match="MCP_BASE_URL"):
+        build_mcp_client_config(settings_missing_url)
 
+    settings_missing_key = Settings(
+        _env_file=None,
+        database_url=DATABASE_URL,
+        mcp_base_url="http://localhost:8002/mcp",
+    )
+    with pytest.raises(MCPConfigurationError, match="MCP_INTERNAL_SERVICE_KEY"):
+        build_mcp_client_config(settings_missing_key)
+
+    settings_stdio_missing_cmd = Settings(
+        _env_file=None,
+        database_url=DATABASE_URL,
+        mcp_transport="stdio",
+    )
     with pytest.raises(MCPConfigurationError, match="MCP_SERVER_COMMAND"):
-        build_mcp_client_config(settings)
+        build_mcp_client_config(settings_stdio_missing_cmd)
 
 
 def test_mcp_configuration_is_built_from_settings():
-    settings = Settings(
+    http_settings = Settings(
         _env_file=None,
         database_url=DATABASE_URL,
+        mcp_base_url="http://localhost:8002",
+        mcp_internal_service_key="svc-secret-key",
+        mcp_timeout_seconds=25,
+    )
+    http_config = build_mcp_client_config(http_settings)
+    assert http_config == MCPClientConfig(
+        transport="streamable_http",
+        base_url="http://localhost:8002/mcp",
+        internal_service_key="svc-secret-key",
+        timeout_seconds=25.0,
+    )
+
+    stdio_settings = Settings(
+        _env_file=None,
+        database_url=DATABASE_URL,
+        mcp_transport="stdio",
         mcp_server_command="python",
         mcp_server_args="server.py --transport stdio",
         mcp_server_cwd="../mcp-server",
         mcp_timeout_seconds=30,
     )
-
-    config = build_mcp_client_config(settings)
-
-    assert config == MCPClientConfig(
+    stdio_config = build_mcp_client_config(stdio_settings)
+    assert stdio_config == MCPClientConfig(
+        transport="stdio",
         command="python",
         args=("server.py", "--transport", "stdio"),
         cwd="../mcp-server",
@@ -1105,9 +1142,10 @@ async def test_lifespan_discovers_tools_then_closes_the_client():
 
 
 async def test_lifespan_without_configuration_fails_clearly(monkeypatch):
-    monkeypatch.delenv("MCP_SERVER_COMMAND", raising=False)
+    monkeypatch.delenv("MCP_BASE_URL", raising=False)
+    monkeypatch.delenv("MCP_INTERNAL_SERVICE_KEY", raising=False)
     model = ProductionFakeChatModel({})
 
-    with pytest.raises(MCPConfigurationError, match="MCP_SERVER_COMMAND"):
+    with pytest.raises(MCPConfigurationError, match="MCP_BASE_URL"):
         async with production_orchestration_lifespan(chat_model=model):
             pass

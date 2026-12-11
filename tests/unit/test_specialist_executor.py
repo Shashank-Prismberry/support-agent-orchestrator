@@ -585,3 +585,56 @@ def test_specialist_port_and_dispatcher_have_no_langgraph_or_scheduler_dependenc
     # Must not import scheduler
     assert "scheduler" not in sys.modules[port_module.__name__].__dict__
     assert "scheduler" not in sys.modules[app_module.__name__].__dict__
+
+
+@pytest.mark.parametrize(
+    ("code", "raw_message"),
+    [
+        (
+            "FORBIDDEN",
+            "Table tickets.internal_notes denied for role Support_Agent; missing refund.issue",
+        ),
+        ("UNAUTHORIZED", "JWT expired for sub=aaaaaaa1-1111-1111-1111-111111111111"),
+        ("NOT_FOUND", "Ticket 123 belongs to org_id=22222222-2222-2222-2222-222222222222"),
+        ("CONFLICT", "Invalid transition from closed to in_progress in table tickets"),
+        ("REQUIRES_APPROVAL", "Missing HMAC approval_token for invoice 769a2504"),
+        ("SERVICE_UNAVAILABLE", "PostgreSQL connection refused on 10.0.0.5:5432"),
+        ("CUSTOM_UNKNOWN_CODE", "Raw stack trace: psycopg.OperationalError at line 42"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_mcp_error_summaries_are_sanitized_and_preserve_codes(
+    sample_request: SpecialistTaskRequest,
+    code: str,
+    raw_message: str,
+) -> None:
+    from support_agent_orchestrator.application.specialists import format_safe_error_message
+    from support_agent_orchestrator.ports.mcp import MCPToolClient
+
+    class _ErrorMCP(MCPToolClient):
+        async def call_tool(self, name, arguments=None, *, user_context, idempotency_key=None):
+            return type(
+                "_ErrResult",
+                (),
+                {
+                    "success": False,
+                    "is_error": True,
+                    "error": {"code": code, "message": raw_message},
+                },
+            )()
+
+    dispatcher = SpecialistTaskDispatcher(
+        triage=MockAgentResponseGenerator("unused"),
+        mcp_client=_ErrorMCP(),
+    )
+    result = await dispatcher.execute_tool_decision(
+        sample_request,
+        "get_ticket_details",
+        {"ticket_id": "769a2504-7c6c-5950-88f9-6382cfeafd12"},
+    )
+
+    assert result.status == "failed"
+    assert result.safe_error_code == code
+    assert result.summary == format_safe_error_message(code)
+    assert raw_message not in result.summary
+    assert result.evidence == ()

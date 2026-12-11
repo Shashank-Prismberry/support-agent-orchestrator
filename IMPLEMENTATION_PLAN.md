@@ -271,8 +271,8 @@ Official AGT tasks remain unchanged and in their existing order:
 1. AGT-1.1 — LangGraph State & Supervisor Node (completed)
 2. AGT-1.2 — Specialized Sub-Agent Nodes (completed)
 3. AGT-2.1 — RAG & MCP Tool Wiring (in progress: MCP tool wiring implemented, RAG adapter not started)
-4. AGT-3.1 — Human-in-the-Loop (HITL) Refund Gate
-5. AGT-3.2 — Graceful RBAC Refusal Handling
+4. AGT-3.1 — Human-in-the-Loop (HITL) Refund Gate (completed 2026-12-07)
+5. AGT-3.2 — Graceful RBAC Refusal Handling (completed 2026-12-07)
 6. AGT-4.1 — Adversarial Red-Teaming Suite
 7. AGT-4.2 — Interactive Demo UI
 
@@ -282,7 +282,7 @@ Separately proposed orchestration work (IDs below are placeholders, not official
 - **ORCH-P3 — Workflow Execution and Specialist Task Contract (complete, P3.1–P3.5.2):** execution domain contracts (`TaskResult`, `DagExecutionState`, `EvidenceRef`), provider-independent specialist task execution port and dispatcher (`SpecialistTaskDispatcher`), central DAG scheduler (`DagScheduler`) with bounded concurrency, individual task timeouts, workflow deadlines, deterministic state transitions, worker cancellation cleanup, and LangGraph integration with explicit scheduler injection. Tested across diamond DAGs, sequential/simultaneous failures, and worker cancellation isolation.
 - **ORCH-P4 — Aggregation and Reliability (complete, P4.1–P4.5, merged in `30deca9`):** aggregation domain models (`AggregatedExecutionOutcome`, `TaskOutcomeSummary`, `AggregatedEvidence`), provider-independent aggregation port (`ResultAggregator`), deterministic aggregation service (`AggregationService`), customer-facing response synthesis (`ResponseSynthesisService`) with structured citation verification against authoritative evidence, fallback on false-success claims, and LangGraph workflow integration (`dag_executor -> aggregator -> END`).
 
-ORCH-P1/P2/P3/P4 are proposed workstreams, separate from the official AGT deliverables. Their completion does not change official AGT statuses. In particular, the external RAG adapter remains not started, the Agent still has no HTTP/worker entry point, and AGT-2.1 is therefore not complete.
+ORCH-P1/P2/P3/P4 are proposed workstreams, separate from the official AGT deliverables. Their completion does not change official AGT statuses. In particular, the external RAG adapter remains not started, and AGT-2.1 is therefore not complete. The Orchestrator FastAPI HTTP transport (`api/app.py`, `api/schemas.py`) and Backend HTTP adapters (`HttpIdentityResolver`, `HttpRefundApprovalClient`) are implemented, security-remediated (`HITL-1`, `HITL-2`, `REC-1`, `CONTRACT-1/2/3`, `LIFE-1`), and verified in offline/mocked and PostgreSQL tests. **AGT-3.2 (Graceful RBAC Refusal Handling)** is also complete (`application/specialists.py`, `application/specialist_executor.py`, `application/response_synthesis.py`, `application/prompts.py`, `tests/unit/test_rbac_refusal.py`, `tests/unit/test_api_app.py`): downstream error sanitization, centralized safe refusal formatting (`CONFLICT` included), Deep-mode fallback/synthesis and prompt hardening, Contract §8 negative authorization coverage, and API error-envelope verification are all verified in the offline unit suite (`1,003 passed, 1 deselected`). AGT-4.1 and AGT-4.2 remain not started.
 
 Recommended sequencing:
 1. Complete/review AGT-2.1 capability contracts and adapters, with refund invocation safely gated pending AGT-3.1.
@@ -325,3 +325,26 @@ Mock Backend, MCP, RAG, LLM and persistence in unit tests. Run integration tests
 The user exclusively controls commits and pushes. Codex must not commit, push, merge, rebase, amend, reset or rewrite history. Branch creation/switching requires explicit instruction.
 
 Work in coherent feature-sized batches. Report changed files, tests actually run/results, unresolved issues and a suggested commit message. Explain dependencies before adding them and obtain approval for security-sensitive changes.
+
+
+## Memory Architecture Milestones
+
+| Milestone | Status | Notes |
+|---|---|---|
+| MEM-1 — Session Memory Foundation | **Complete** | `orchestrator_db.orchestrator` (`20261203_02`), `PostgresSessionMemoryRepository`, `SessionOrchestrationService`, `build_production_request_service()` |
+| MEM-2A — Metadata and Historical Retrieval | **Complete** | `PersistedSessionMessage`, `load_messages_with_metadata()`, `search_conversation_messages()` |
+| MEM-2B — Context Assembly | **Complete** | `ContextAssemblyService` (mode-neutral, 6 recent + 3 historical, 8,000-char budget) |
+| MEM-2B.1 — Test Coverage Completion | **Complete** | 10 unit tests in `tests/unit/test_context_assembly.py` |
+| MEM-2C — Production Wiring | **Complete** | `ContextAssemblyService` wired into `SessionOrchestrationService` & `graph/production.py`; final test-coverage closure verified in `tests/unit/test_session_orchestration.py` |
+| MEM-3 — Account-Level Long-Term Memory | **Complete** | Overall complete (audit: **PASS WITH MINOR GAPS** — non-blocking follow-ups in `PROGRESS.md`). Presentation-only (`response_tone`, `preferred_language`), max 10 / 1,500 chars, fails open in `ContextAssemblyService`, 4-field `AgentState` preserved. |
+| MEM-3A — Domain & Repository Contract | **Complete** | `domain/account_memory.py`, `ports/account_memory.py` |
+| MEM-3B — PostgreSQL Repository & Migration | **Complete** | `20261207_03_account_preferences.py`, `infrastructure/account_memory.py` (`orchestrator.account_preferences`) |
+| MEM-3C — Account Memory Application Service | **Complete** | `application/account_memory.py` (`AccountMemoryService`) |
+| MEM-3D — Context & Graph Integration | **Complete** | `ContextAssemblyService.assemble_full_context()`, `InternalGraphInput`, `_WorkflowState`, `format_account_preferences_context()`, `graph/production.py` |
+
+### Pre-AGT-3.1 Persistence Foundation
+
+| Milestone | Status | Notes |
+|---|---|---|
+| PostgreSQL LangGraph Checkpointing & Execution Recovery Foundation | **Complete** (2026-12-07) | `domain/checkpointing.py`, `infrastructure/checkpointing.py` (`AsyncPostgresSaver` pinned to `orchestrator`), `20261207_04_execution_recovery.py`, DB-time lease fencing (`StaleLeaseError`, `renew_lease`, `recover_abandoned_execution`), `SessionOrchestrationService.recover_abandoned_turn()`, `OrchestrationGraph.aget_state()` / `aresume()`, `graph/production.py`. AGT-3.1 itself remains **Not started**. |
+| Shared Team Contract v4.1 Migration (Orchestrator-side) | **Implemented & Offline Verified** (2026-12-11) | Streamable HTTP `/mcp` client with `X-User-Context` + `X-Internal-Service-Key` + `Idempotency-Key` (STDIO dev fallback only), 8 canonical MCP tools, `TrustedUserContext.from_v41_job_context()`, operation-level idempotency, `redis.asyncio` Streams worker + atomic SSE (`application/worker.py`, `infrastructure/adapters/redis_streams.py`, `worker.py`), escalation handoff & copilot isolation (`application/escalation.py`), and `HttpKnowledgeRetriever` (`infrastructure/adapters/rag_client.py`). External Backend internal refund route, RAG `/v1/kb/retrieve`, and MCP `INTERNAL_SERVICE_KEY` runtime config remain external blockers. |

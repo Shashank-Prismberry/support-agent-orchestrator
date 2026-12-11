@@ -123,7 +123,7 @@ class TestResponseSynthesis:
         assert claim not in result
         assert "I was able to partially complete your request:" in result
         assert "- Completed: Resolved" in result
-        assert "t2: Could not be completed due to a processing issue." in result
+        assert "t2: The requested operation could not be completed at this time." in result
 
     @pytest.mark.asyncio
     async def test_adversarial_prompt_injection_in_summary_triggers_safe_fallback(
@@ -232,10 +232,87 @@ class TestResponseSynthesis:
         fallback = format_deterministic_fallback(outcome)
 
         assert "- Completed: Step 1" in fallback
-        assert "- t2: Could not be completed due to a processing issue." in fallback
+        assert "- t2: The requested operation could not be completed at this time." in fallback
         assert (
             "- t3: Could not be completed because prerequisite tasks did not succeed." in fallback
         )
         assert "- t4: Cancelled before completion." in fallback
         # Internal error code must not leak
         assert "PROVIDER_FAILURE" not in fallback
+
+    @pytest.mark.parametrize(
+        ("error_code", "expected_phrase"),
+        [
+            ("FORBIDDEN", "do not have permission"),
+            ("UNAUTHORIZED", "Authentication is required"),
+            ("NOT_FOUND", "could not be found"),
+            ("CONFLICT", "conflicts with the current record state"),
+            ("REQUIRES_APPROVAL", "requires approval"),
+            ("VALIDATION_ERROR", "invalid"),
+            ("SERVICE_UNAVAILABLE", "currently unavailable"),
+            ("MCP_UNAVAILABLE", "currently unavailable"),
+            ("UNKNOWN_INTERNAL_ERR", "could not be completed at this time"),
+        ],
+    )
+    def test_deterministic_fallback_distinguishes_error_codes_without_raw_leakage(
+        self,
+        error_code: str,
+        expected_phrase: str,
+    ) -> None:
+        raw_internal = f"RAW_SECRET_DB_DETAIL_{error_code}_tickets.internal_notes"
+        t1 = TaskOutcomeSummary(
+            task_id="t1",
+            status="failed",
+            summary=raw_internal,
+            safe_error_code=error_code,
+        )
+        outcome = _make_outcome(disposition="failed", outcomes=(t1,))
+
+        fallback = format_deterministic_fallback(outcome)
+
+        assert expected_phrase in fallback
+        assert raw_internal not in fallback
+        assert error_code not in fallback
+
+    def test_deterministic_fallback_partial_failure_separates_succeeded_and_forbidden(self) -> None:
+        t1 = TaskOutcomeSummary(task_id="t1", status="succeeded", summary="Ticket T-1 is open.")
+        t2 = TaskOutcomeSummary(
+            task_id="t2",
+            status="failed",
+            summary="Hidden internal note content leaked",
+            safe_error_code="FORBIDDEN",
+        )
+        outcome = _make_outcome(
+            disposition="partial_failure",
+            outcomes=(t1, t2),
+            failure_reason="Partial failure",
+        )
+
+        fallback = format_deterministic_fallback(outcome)
+
+        assert "- Completed: Ticket T-1 is open." in fallback
+        assert "- t2: You do not have permission to perform this operation." in fallback
+        assert "Hidden internal note content leaked" not in fallback
+
+    def test_synthesis_instruction_and_prompt_harden_rbac_and_scrub_failed_summaries(self) -> None:
+        from support_agent_orchestrator.application.response_synthesis import (
+            build_synthesis_prompt,
+            build_synthesis_system_instruction,
+        )
+
+        instr = build_synthesis_system_instruction()
+        assert "FORBIDDEN" in instr
+        assert "never retry" in instr.lower()
+        assert "permission names" in instr.lower()
+        assert "hidden/internal notes" in instr.lower()
+
+        raw_leak = "SELECT * FROM internal_notes WHERE role='Support_Agent'"
+        t1 = TaskOutcomeSummary(
+            task_id="t1",
+            status="failed",
+            summary=raw_leak,
+            safe_error_code="FORBIDDEN",
+        )
+        prompt = build_synthesis_prompt(_make_outcome(disposition="failed", outcomes=(t1,)))
+        assert raw_leak not in prompt
+        assert "You do not have permission to perform this operation." in prompt

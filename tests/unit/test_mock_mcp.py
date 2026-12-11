@@ -26,15 +26,16 @@ FAKE_AUTH_HEADERS = {
 
 
 async def test_tool_discovery():
-    """Verify discovery of all six canonical tools with proper schema definitions."""
+    """Verify discovery of all eight canonical tools (plus probes filtered by client)."""
     client = MockMCPClient()
     tools = await client.list_tools()
 
-    assert len(tools) == 6
-    discovered_names = {tool.name for tool in tools}
+    business_tools = [t for t in tools if t.name in CANONICAL_TOOL_NAMES]
+    assert len(business_tools) == 8
+    discovered_names = {tool.name for tool in business_tools}
     assert discovered_names == set(CANONICAL_TOOL_NAMES)
 
-    for tool in tools:
+    for tool in business_tools:
         assert tool.name in CANONICAL_TOOL_NAMES
         assert tool.description
         assert isinstance(tool.parameters, dict)
@@ -498,7 +499,7 @@ async def test_async_context_manager():
     """Verify MockMCPClient supports the standard async context manager interface."""
     async with MockMCPClient() as client:
         tools = await client.list_tools()
-        assert len(tools) == 6
+    assert {t.name for t in tools if t.name in CANONICAL_TOOL_NAMES} == set(CANONICAL_TOOL_NAMES)
 
 
 async def test_public_agent_state_exactly_four_fields():
@@ -519,7 +520,7 @@ async def test_public_agent_state_exactly_four_fields():
 async def test_live_mcp_schema_parity():
     """Verify mock tool names, arg names, required/optional status, and types match live MCP."""
     client = MockMCPClient()
-    tools = {t.name: t for t in await client.list_tools()}
+    tools = {t.name: t for t in await client.list_tools() if t.name in CANONICAL_TOOL_NAMES}
 
     expected_arg_names = {
         "get_ticket_details": {"ticket_id"},
@@ -534,9 +535,12 @@ async def test_live_mcp_schema_parity():
             "channel",
             "product_name",
             "invoice_id",
+            "idempotency_key",
         },
-        "update_ticket_status": {"ticket_id", "status", "reason"},
-        "add_internal_note": {"ticket_id", "note"},
+        "update_ticket_status": {"ticket_id", "status", "reason", "idempotency_key"},
+        "get_internal_notes": {"ticket_id", "limit", "offset"},
+        "add_internal_note": {"ticket_id", "note", "idempotency_key"},
+        "add_ticket_message": {"ticket_id", "body", "sender_type", "idempotency_key"},
         "issue_refund": {
             "invoice_id",
             "amount",
@@ -550,7 +554,9 @@ async def test_live_mcp_schema_parity():
         "search_tickets": [],
         "create_ticket": [],
         "update_ticket_status": ["ticket_id", "status"],
+        "get_internal_notes": ["ticket_id"],
         "add_internal_note": ["ticket_id", "note"],
+        "add_ticket_message": ["ticket_id", "body"],
         "issue_refund": ["invoice_id", "amount", "reason", "idempotency_key"],
     }
 
@@ -564,7 +570,13 @@ async def test_live_mcp_schema_parity():
             assert forbidden not in schema["properties"], f"{forbidden} leaked into {name}"
 
     # Verify union types matching live FastMCP schemas
-    for tid_tool in ("get_ticket_details", "update_ticket_status", "add_internal_note"):
+    for tid_tool in (
+        "get_ticket_details",
+        "update_ticket_status",
+        "get_internal_notes",
+        "add_internal_note",
+        "add_ticket_message",
+    ):
         tid_types = {
             t["type"] for t in tools[tid_tool].parameters["properties"]["ticket_id"]["anyOf"]
         }

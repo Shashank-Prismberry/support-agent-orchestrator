@@ -1,18 +1,24 @@
 """Injected specialist nodes for AGT-1.2."""
 
+import asyncio
+import hashlib
 import json
 from collections.abc import Mapping
 from typing import Any, Literal
-from uuid import uuid4
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
+from langgraph.config import get_config
+from langgraph.types import interrupt
 
+from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
 from support_agent_orchestrator.application.prompts import (
     AgentName,
     build_specialist_instruction,
+    format_account_preferences_context,
+    format_knowledge_retrieval_context,
 )
-from support_agent_orchestrator.domain.context import TrustedUserContext
-from support_agent_orchestrator.domain.execution import TaskResult
+from support_agent_orchestrator.domain.context import ConversationChannel, TrustedUserContext
+from support_agent_orchestrator.domain.execution import EvidenceRef, TaskResult
 from support_agent_orchestrator.domain.input import validate_internal_user_context
 from support_agent_orchestrator.domain.state import AgentState, sanitize_messages
 from support_agent_orchestrator.ports.agents import AgentResponseGenerator, GenerationRequest
@@ -71,6 +77,14 @@ def _parse_structured_tool_decision(result: object) -> Mapping[str, Any] | None:
     return payload
 
 
+def _in_langgraph_runnable() -> bool:
+    try:
+        get_config()
+        return True
+    except Exception:
+        return False
+
+
 class SpecialistNode:
     """Async specialist node that appends exactly one generated AI message."""
 
@@ -79,21 +93,92 @@ class SpecialistNode:
         agent_name: AgentName,
         generator: AgentResponseGenerator,
         task_executor: SpecialistToolDecisionExecutor | None = None,
+        knowledge_service: KnowledgeRetrievalService | None = None,
     ) -> None:
         self.agent_name = agent_name
         self._generator = generator
         self._task_executor = task_executor
+        self._knowledge_service = knowledge_service
 
-    async def __call__(self, state: AgentState) -> dict[str, list[AIMessage]]:
+    async def __call__(self, state: AgentState) -> dict[str, Any]:
         self._validate_state(state)
         try:
             context = validate_internal_user_context(state["user_context"])
         except ValueError:
             raise SpecialistContextError("Specialist state has invalid user context") from None
         messages = _bounded_specialist_context(state["messages"])
+        kb_evidence: tuple[EvidenceRef, ...] = ()
+        kb_task_id: str | None = None
+        if self.agent_name == "knowledge" and self._knowledge_service is not None:
+            current_query = next(
+                (msg.content for msg in reversed(messages) if msg.role == "human"),
+                "",
+            ).strip()
+            turn_index = sum(1 for msg in messages if msg.role == "human")
+            kb_task_id = f"quick_knowledge_{turn_index}_kb"
+            if current_query:
+                try:
+                    kb_result = await self._knowledge_service.retrieve(
+                        current_query,
+                        user_context=context,
+                        limit=5,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    raw_code = getattr(exc, "code", None)
+                    code = (
+                        raw_code
+                        if raw_code
+                        in {
+                            "UNAUTHORIZED",
+                            "FORBIDDEN",
+                            "VALIDATION_ERROR",
+                            "SERVICE_UNAVAILABLE",
+                            "INTERNAL_ERROR",
+                        }
+                        else "SERVICE_UNAVAILABLE"
+                    )
+                    safe_msg = format_safe_error_message(code)
+                    failed_task = TaskResult(
+                        task_id=kb_task_id,
+                        status="failed",
+                        summary=safe_msg,
+                        safe_error_code=code,
+                        evidence=(),
+                    )
+                    return {
+                        "messages": [AIMessage(content=safe_msg)],
+                        "last_task_result": failed_task,
+                    }
+
+                kb_evidence = tuple(
+                    EvidenceRef(
+                        source_type="kb_passage",
+                        identifier=str(p.document_id),
+                        summary=f"{p.title}: {p.content}"[:500],
+                    )
+                    for p in kb_result.results[:5]
+                )
+                kb_context = format_knowledge_retrieval_context(kb_result)
+                messages = (
+                    *messages[:-1],
+                    RoutingMessage(role="human", content=kb_context),
+                    messages[-1],
+                )
+
+        raw_preferences = state.get("account_preferences", ())
+        presentation_context = format_account_preferences_context(
+            raw_preferences if isinstance(raw_preferences, (tuple, list)) else ()
+        )
+        raw_channel = state.get("conversation_channel", "customer")
+        channel: ConversationChannel = "copilot" if raw_channel == "copilot" else "customer"
         request = GenerationRequest(
-            system_instruction=build_specialist_instruction(self.agent_name, context),
+            system_instruction=build_specialist_instruction(
+                self.agent_name, context, channel=channel
+            ),
             messages=messages,
+            presentation_context=presentation_context,
         )
 
         result: object | None = None
@@ -116,7 +201,16 @@ class SpecialistNode:
         if isinstance(result, str):
             if not result.strip():
                 raise SpecialistExecutionError("The specialist generator returned invalid output")
-            return {"messages": [AIMessage(content=result.strip())]}
+            cleaned = result.strip()
+            update: dict[str, Any] = {"messages": [AIMessage(content=cleaned)]}
+            if kb_task_id is not None:
+                update["last_task_result"] = TaskResult(
+                    task_id=kb_task_id,
+                    status="succeeded",
+                    summary=cleaned[:1000],
+                    evidence=kb_evidence,
+                )
+            return update
 
         if isinstance(result, Mapping):
             return await self._execute_tool_decision(
@@ -144,13 +238,73 @@ class SpecialistNode:
         if not isinstance(arguments, Mapping):
             raise SpecialistExecutionError("The specialist tool arguments are invalid")
 
+        clean_tool_name = tool_name.strip()
+        call_arguments = dict(arguments)
         current_request = next(
             (message.content for message in reversed(messages) if message.role == "human"),
             "Execute the requested specialist operation",
         )
         objective = current_request[:500].strip() or "Execute the requested specialist operation"
+        turn_index = sum(1 for message in messages if message.role == "human")
+        operation_digest = hashlib.sha256(
+            f"{self.agent_name}:{clean_tool_name}:{turn_index}:{len(messages)}:{current_request}".encode()
+        ).hexdigest()[:12]
+        deterministic_task_id = f"quick_{self.agent_name}_{turn_index}_{operation_digest}"
+
+        approval_update: dict[str, object] = {}
+        if clean_tool_name == "issue_refund":
+            from support_agent_orchestrator.application.specialist_executor import (
+                derive_operation_idempotency_key,
+                extract_pending_refund_approval,
+                get_execution_idempotency_job_id,
+                get_request_approval_token,
+            )
+
+            if (
+                call_arguments.get("idempotency_key") is None
+                or not str(call_arguments.get("idempotency_key")).strip()
+            ):
+                derived_refund_key = derive_operation_idempotency_key(
+                    job_id=get_execution_idempotency_job_id(),
+                    operation_id=f"{deterministic_task_id}:{clean_tool_name}",
+                )
+                if derived_refund_key is not None:
+                    call_arguments["idempotency_key"] = derived_refund_key
+
+            if get_request_approval_token() is None:
+                pending = extract_pending_refund_approval(call_arguments)
+                if pending is not None and _in_langgraph_runnable():
+                    decision_payload = interrupt(
+                        {
+                            "type": "refund_approval_required",
+                            "invoice_id": str(pending.invoice_id),
+                            "amount": str(pending.amount),
+                            "reason": pending.reason,
+                            "idempotency_key": pending.idempotency_key,
+                        }
+                    )
+                    if (
+                        not isinstance(decision_payload, Mapping)
+                        or decision_payload.get("decision") != "approved"
+                    ):
+                        return {
+                            "approval_status": "rejected",
+                            "messages": [
+                                AIMessage(
+                                    content=(
+                                        "The refund request was rejected and will not be processed."
+                                    )
+                                )
+                            ],
+                        }
+                    if get_request_approval_token() is None:
+                        raise SpecialistExecutionError(
+                            "Approved refund resume requires a valid approval token"
+                        )
+                    approval_update["approval_status"] = "approved"
+
         task_request = SpecialistTaskRequest(
-            task_id=f"quick_{self.agent_name}_{uuid4().hex[:8]}",
+            task_id=deterministic_task_id,
             specialist=self.agent_name,
             objective=objective,
             expected_outputs=("Verified MCP tool result",),
@@ -159,10 +313,14 @@ class SpecialistNode:
 
         task_result = await self._task_executor.execute_tool_decision(
             task_request,
-            tool_name.strip(),
-            dict(arguments),
+            clean_tool_name,
+            call_arguments,
         )
-        return {"messages": [AIMessage(content=_format_quick_context_task_result(task_result))]}
+        return {
+            **approval_update,
+            "messages": [AIMessage(content=_format_quick_context_task_result(task_result))],
+            "last_task_result": task_result,
+        }
 
     def _validate_state(self, state: Mapping[str, object]) -> None:
         if not isinstance(state, Mapping):
@@ -234,6 +392,35 @@ def _bounded_specialist_context(messages: list[AnyMessage]) -> tuple[RoutingMess
     return tuple(bounded_prior)
 
 
+_UNAVAILABLE_SAFE_MESSAGE = (
+    "The supporting service is currently unavailable. Please try again later."
+)
+_CUSTOMER_SAFE_ERROR_MESSAGES: dict[str, str] = {
+    "BAD_REQUEST": "The requested operation cannot be processed due to business rules.",
+    "UNAUTHORIZED": "Authentication is required before this operation can be completed.",
+    "FORBIDDEN": "You do not have permission to perform this operation.",
+    "NOT_FOUND": "The requested record could not be found or is outside your accessible scope.",
+    "CONFLICT": "The requested operation conflicts with the current record state.",
+    "VALIDATION_ERROR": (
+        "The requested operation could not be completed because the tool arguments were invalid."
+    ),
+    "REQUIRES_APPROVAL": "This operation requires approval before it can be completed.",
+    "MCP_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
+    "SERVICE_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
+    "BACKEND_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
+    "MCP_PROTOCOL_ERROR": _UNAVAILABLE_SAFE_MESSAGE,
+    "INTERNAL_ERROR": "The requested operation failed due to an internal error.",
+}
+_DEFAULT_SAFE_ERROR_MESSAGE = "The requested operation could not be completed at this time."
+
+
+def format_safe_error_message(error_code: str | None) -> str:
+    """Return a deterministic, customer-safe refusal or error message for a structured code."""
+    if not error_code:
+        return _DEFAULT_SAFE_ERROR_MESSAGE
+    return _CUSTOMER_SAFE_ERROR_MESSAGES.get(error_code, _DEFAULT_SAFE_ERROR_MESSAGE)
+
+
 def _format_quick_context_task_result(task_result: TaskResult) -> str:
     """Convert a terminal specialist task result into a safe customer-facing response."""
     if task_result.status == "succeeded":
@@ -251,23 +438,7 @@ def _format_quick_context_task_result(task_result: TaskResult) -> str:
             )
         return summary or "The requested operation completed successfully."
 
-    error_code = task_result.safe_error_code
-    if error_code == "UNAUTHORIZED":
-        return "Authentication is required before this operation can be completed."
-    if error_code == "FORBIDDEN":
-        return "You do not have permission to perform this operation."
-    if error_code == "NOT_FOUND":
-        return "The requested record could not be found or is outside your accessible scope."
-    if error_code == "VALIDATION_ERROR":
-        return (
-            "The requested operation could not be completed because "
-            "the tool arguments were invalid."
-        )
-    if error_code == "REQUIRES_APPROVAL":
-        return "This operation requires approval before it can be completed."
-    if error_code in ("MCP_UNAVAILABLE", "SERVICE_UNAVAILABLE", "BACKEND_UNAVAILABLE"):
-        return "The supporting service is currently unavailable. Please try again later."
-    return "The requested operation could not be completed at this time."
+    return format_safe_error_message(task_result.safe_error_code)
 
 
 def build_specialist_nodes(
@@ -276,11 +447,17 @@ def build_specialist_nodes(
     knowledge: AgentResponseGenerator,
     billing: AgentResponseGenerator,
     task_executor: SpecialistToolDecisionExecutor | None = None,
+    knowledge_service: KnowledgeRetrievalService | None = None,
 ) -> dict[Literal["triage", "knowledge", "billing"], SpecialistNode]:
     """Build the three independently injected specialist nodes."""
 
     return {
         "triage": SpecialistNode("triage", triage, task_executor),
-        "knowledge": SpecialistNode("knowledge", knowledge, task_executor),
+        "knowledge": SpecialistNode(
+            "knowledge",
+            knowledge,
+            task_executor,
+            knowledge_service=knowledge_service,
+        ),
         "billing": SpecialistNode("billing", billing, task_executor),
     }

@@ -215,9 +215,11 @@ The only currently defined capabilities are:
 | `search_tickets` | Triage | Contract query/status/limit; max limit 50 |
 | `create_ticket` | Triage | Side effect; Backend authorizes |
 | `update_ticket_status` | Triage | Backend enforces permission and lifecycle |
-| `add_internal_note` | Triage, staff workflow only | Staff permission required; customer forbidden |
+| `add_internal_note` | Triage, staff workflow only | Staff `ticket.note:write` required; customer forbidden |
+| `get_internal_notes` | Triage, staff workflow only | Staff `ticket.note:read` required; customer forbidden (v4.1) |
+| `add_ticket_message` | Triage / Escalation Handoff | Appends public customer/AI/support message via MCP (v4.1) |
 | `issue_refund` | Billing | Backend enforces permission, amount and approval token |
-| `retrieve_kb` | Knowledge | RAG enforces tenant and authorized KB tier filtering |
+| `retrieve_kb` | Knowledge | External HTTP RAG (`/v1/kb/retrieve`) enforces tenant and tier filtering |
 
 The specialist mapping is an application-level default proposal. It does not replace downstream authorization. Do not automatically expose discovered tools. Any change to allowlists requires review.
 

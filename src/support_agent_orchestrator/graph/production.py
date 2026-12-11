@@ -8,14 +8,30 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from support_agent_orchestrator.application.acceptance import RequestAcceptanceService
+from support_agent_orchestrator.application.account_memory import AccountMemoryService
 from support_agent_orchestrator.application.aggregation import AggregationService
+from support_agent_orchestrator.application.context_assembly import ContextAssemblyService
+from support_agent_orchestrator.application.escalation import EscalationHandoffService
+from support_agent_orchestrator.application.ingress import AuthenticatedRequestService
+from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
 from support_agent_orchestrator.application.planning import PlanningService
 from support_agent_orchestrator.application.scheduler import DagScheduler
+from support_agent_orchestrator.application.session_orchestration import SessionOrchestrationService
 from support_agent_orchestrator.application.specialist_executor import SpecialistTaskDispatcher
 from support_agent_orchestrator.application.specialists import build_specialist_nodes
+from support_agent_orchestrator.application.worker import RedisChatJobProcessor, RedisChatWorker
 from support_agent_orchestrator.config.settings import Settings
 from support_agent_orchestrator.graph.workflow import OrchestrationGraph, build_orchestration_graph
+from support_agent_orchestrator.infrastructure.acceptance import PostgresAtomicRequestAcceptor
+from support_agent_orchestrator.infrastructure.account_memory import PostgresAccountMemoryRepository
+from support_agent_orchestrator.infrastructure.adapters.backend_client import (
+    HttpRefundApprovalClient,
+    create_backend_http_client,
+)
 from support_agent_orchestrator.infrastructure.adapters.conversational_generator import (
     LangChainConversationalGenerator,
 )
@@ -26,6 +42,11 @@ from support_agent_orchestrator.infrastructure.adapters.llm import ChatModelFact
 from support_agent_orchestrator.infrastructure.adapters.mcp_client import (
     MCPClientConfig,
     ProductionMCPClient,
+)
+from support_agent_orchestrator.infrastructure.adapters.rag_client import HttpKnowledgeRetriever
+from support_agent_orchestrator.infrastructure.adapters.redis_streams import (
+    RedisStreamsAdapter,
+    create_redis_client,
 )
 from support_agent_orchestrator.infrastructure.adapters.request_analyzer import (
     LangChainRequestAnalyzer,
@@ -39,6 +60,14 @@ from support_agent_orchestrator.infrastructure.adapters.specialist_generator imp
 from support_agent_orchestrator.infrastructure.adapters.supervisor_router import (
     LangChainSupervisorRouter,
 )
+from support_agent_orchestrator.infrastructure.checkpointing import postgres_checkpointer_lifespan
+from support_agent_orchestrator.infrastructure.database import (
+    create_database_engine,
+    create_session_factory,
+)
+from support_agent_orchestrator.infrastructure.memory import PostgresSessionMemoryRepository
+from support_agent_orchestrator.ports.approval import RefundApprovalClient
+from support_agent_orchestrator.ports.identity import IdentityResolver
 
 
 class MCPConfigurationError(ValueError):
@@ -46,17 +75,41 @@ class MCPConfigurationError(ValueError):
 
 
 def build_mcp_client_config(settings: Settings) -> MCPClientConfig:
-    """Build the stdio MCP client configuration from centralized Settings."""
+    """Build v4.1 Streamable HTTP (or explicit local-dev STDIO) MCP client config."""
     if not isinstance(settings, Settings):
         raise TypeError("build_mcp_client_config requires a Settings instance")
+
+    if settings.mcp_transport == "streamable_http":
+        base_url = (settings.mcp_base_url or "").strip()
+        if not base_url:
+            raise MCPConfigurationError(
+                "MCP_BASE_URL must be configured before starting the Streamable HTTP MCP client."
+            )
+        service_key = (
+            settings.mcp_internal_service_key.get_secret_value().strip()
+            if settings.mcp_internal_service_key is not None
+            else ""
+        )
+        if not service_key:
+            raise MCPConfigurationError(
+                "MCP_INTERNAL_SERVICE_KEY must be set to a non-empty secret for "
+                "Streamable HTTP MCP authentication."
+            )
+        return MCPClientConfig(
+            transport="streamable_http",
+            base_url=base_url,
+            internal_service_key=service_key,
+            timeout_seconds=settings.mcp_timeout_seconds,
+        )
 
     command = (settings.mcp_server_command or "").strip()
     if not command:
         raise MCPConfigurationError(
-            "MCP_SERVER_COMMAND must be configured before starting the production MCP client."
+            "MCP_SERVER_COMMAND must be configured before starting the STDIO MCP client."
         )
 
     return MCPClientConfig(
+        transport="stdio",
         command=command,
         args=tuple(shlex.split(settings.mcp_server_args)),
         cwd=(settings.mcp_server_cwd or "").strip() or None,
@@ -70,6 +123,8 @@ def build_production_orchestration_graph(
     model_factory: ChatModelFactory | None = None,
     chat_model: BaseChatModel | None = None,
     mcp_client: Any = None,
+    checkpointer: BaseCheckpointSaver | None = None,
+    knowledge_service: KnowledgeRetrievalService | None = None,
 ) -> OrchestrationGraph:
     """Wire all production Groq/LangChain adapters and MCP client into the orchestration graph.
 
@@ -85,6 +140,14 @@ def build_production_orchestration_graph(
         factory = model_factory or ChatModelFactory(resolved_settings)
         shared_model = factory.create_chat_model()
 
+    resolved_knowledge_service = knowledge_service
+    if (
+        resolved_knowledge_service is None
+        and resolved_settings is not None
+        and (resolved_settings.rag_base_url or "").strip()
+    ):
+        resolved_knowledge_service = build_production_knowledge_service(resolved_settings)
+
     triage_gen = LangChainSpecialistGenerator(specialist="triage", chat_model=shared_model)
     knowledge_gen = LangChainSpecialistGenerator(specialist="knowledge", chat_model=shared_model)
     billing_gen = LangChainSpecialistGenerator(specialist="billing", chat_model=shared_model)
@@ -94,6 +157,7 @@ def build_production_orchestration_graph(
         knowledge=knowledge_gen,
         billing=billing_gen,
         mcp_client=mcp_client,
+        knowledge_service=resolved_knowledge_service,
     )
 
     return build_orchestration_graph(
@@ -106,10 +170,12 @@ def build_production_orchestration_graph(
             knowledge=knowledge_gen,
             billing=billing_gen,
             task_executor=dispatcher,
+            knowledge_service=resolved_knowledge_service,
         ),
         dag_scheduler=DagScheduler(dispatcher, settings=resolved_settings),
         result_aggregator=AggregationService(),
         response_synthesizer=LangChainResponseSynthesizer(chat_model=shared_model),
+        checkpointer=checkpointer,
     )
 
 
@@ -121,8 +187,12 @@ async def production_orchestration_lifespan(
     model_factory: ChatModelFactory | None = None,
     chat_model: BaseChatModel | None = None,
     mcp_client: ProductionMCPClient | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
+    knowledge_service: KnowledgeRetrievalService | None = None,
+    enable_checkpointing: bool = True,
+    setup_checkpointer: bool = True,
 ) -> AsyncIterator[OrchestrationGraph]:
-    """Manage ProductionMCPClient lifecycle around the production orchestration graph."""
+    """Manage ProductionMCPClient and PostgreSQL checkpointer lifecycles."""
     client = mcp_client
     if client is None:
         config = (
@@ -134,9 +204,192 @@ async def production_orchestration_lifespan(
 
     async with client as connected_client:
         await connected_client.discover_tools()
-        yield build_production_orchestration_graph(
-            settings=settings,
-            model_factory=model_factory,
-            chat_model=chat_model,
-            mcp_client=connected_client,
-        )
+        if checkpointer is not None or not enable_checkpointing:
+            yield build_production_orchestration_graph(
+                settings=settings,
+                model_factory=model_factory,
+                chat_model=chat_model,
+                mcp_client=connected_client,
+                checkpointer=checkpointer,
+                knowledge_service=knowledge_service,
+            )
+        else:
+            async with postgres_checkpointer_lifespan(
+                settings=settings,
+                setup=setup_checkpointer,
+            ) as pg_checkpointer:
+                yield build_production_orchestration_graph(
+                    settings=settings,
+                    model_factory=model_factory,
+                    chat_model=chat_model,
+                    mcp_client=connected_client,
+                    checkpointer=pg_checkpointer,
+                    knowledge_service=knowledge_service,
+                )
+
+
+def build_production_request_service(
+    *,
+    identity_resolver: IdentityResolver,
+    settings: Settings | None = None,
+    graph: OrchestrationGraph | None = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    chat_model: BaseChatModel | None = None,
+    mcp_client: Any = None,
+    account_memory_service: AccountMemoryService | None = None,
+    checkpointer: BaseCheckpointSaver | None = None,
+    approval_client: RefundApprovalClient | None = None,
+    knowledge_service: KnowledgeRetrievalService | None = None,
+) -> AuthenticatedRequestService:
+    """Wire AuthenticatedRequestService -> SessionOrchestrationService -> Postgres + Graph."""
+    resolved_settings = settings or Settings()  # type: ignore[call-arg]
+    resolved_graph = graph or build_production_orchestration_graph(
+        settings=resolved_settings,
+        chat_model=chat_model,
+        mcp_client=mcp_client,
+        checkpointer=checkpointer,
+        knowledge_service=knowledge_service,
+    )
+    if session_factory is None:
+        engine = create_database_engine(resolved_settings)
+        resolved_session_factory = create_session_factory(engine)
+    else:
+        resolved_session_factory = session_factory
+
+    acceptance_service = RequestAcceptanceService(
+        PostgresAtomicRequestAcceptor(resolved_session_factory)
+    )
+    memory_repository = PostgresSessionMemoryRepository(resolved_session_factory)
+    resolved_account_memory_service = account_memory_service or AccountMemoryService(
+        repository=PostgresAccountMemoryRepository(resolved_session_factory)
+    )
+    context_assembler = ContextAssemblyService(
+        memory_repository=memory_repository,
+        account_memory_service=resolved_account_memory_service,
+    )
+    session_orchestrator = SessionOrchestrationService(
+        acceptance_service=acceptance_service,
+        memory_repository=memory_repository,
+        context_assembler=context_assembler,
+        graph=resolved_graph,
+        approval_client=approval_client,
+    )
+    return AuthenticatedRequestService(
+        identity_resolver=identity_resolver,
+        graph=resolved_graph,
+        session_orchestrator=session_orchestrator,
+    )
+
+
+def build_production_knowledge_service(settings: Settings) -> KnowledgeRetrievalService:
+    """Wire KnowledgeRetrievalService to the separate external RAG HTTP retriever."""
+    token = settings.rag_service_token.get_secret_value() if settings.rag_service_token else None
+    retriever = HttpKnowledgeRetriever(
+        base_url=settings.rag_base_url,
+        service_token=token,
+        timeout_seconds=settings.rag_timeout_seconds,
+    )
+    return KnowledgeRetrievalService(retriever)
+
+
+@asynccontextmanager
+async def production_worker_lifespan(
+    *,
+    settings: Settings | None = None,
+    chat_model: BaseChatModel | None = None,
+    mcp_client: ProductionMCPClient | None = None,
+    redis_client: Any = None,
+    session_factory: async_sessionmaker[AsyncSession] | None = None,
+    knowledge_service: KnowledgeRetrievalService | None = None,
+    approval_client: RefundApprovalClient | None = None,
+    enable_checkpointing: bool = True,
+    setup_checkpointer: bool = True,
+) -> AsyncIterator[RedisChatWorker]:
+    """Compose the v4.1 Redis Streams worker, Streamable HTTP MCP client, and PostgreSQL."""
+    resolved_settings = settings or Settings()  # type: ignore[call-arg]
+    resolved_settings.validate_production_worker_settings()
+    assert resolved_settings.redis_url is not None
+
+    resolved_redis = redis_client or create_redis_client(
+        resolved_settings.redis_url.get_secret_value()
+    )
+    redis_transport = RedisStreamsAdapter(resolved_redis)
+
+    engine = None
+    if session_factory is None:
+        engine = create_database_engine(resolved_settings)
+        resolved_session_factory = create_session_factory(engine)
+    else:
+        resolved_session_factory = session_factory
+
+    backend_http_client = None
+    resolved_approval_client = approval_client
+    if resolved_approval_client is None:
+        backend_http_client = create_backend_http_client(resolved_settings)
+        resolved_approval_client = HttpRefundApprovalClient(backend_http_client)
+
+    client = mcp_client or ProductionMCPClient(build_mcp_client_config(resolved_settings))
+
+    try:
+        async with client as connected_mcp:
+            await connected_mcp.discover_tools()
+            async with production_orchestration_lifespan(
+                settings=resolved_settings,
+                chat_model=chat_model,
+                mcp_client=connected_mcp,
+                knowledge_service=knowledge_service,
+                enable_checkpointing=enable_checkpointing,
+                setup_checkpointer=setup_checkpointer,
+            ) as graph:
+                acceptance_service = RequestAcceptanceService(
+                    PostgresAtomicRequestAcceptor(resolved_session_factory)
+                )
+                memory_repository = PostgresSessionMemoryRepository(resolved_session_factory)
+                account_memory_service = AccountMemoryService(
+                    repository=PostgresAccountMemoryRepository(resolved_session_factory)
+                )
+                context_assembler = ContextAssemblyService(
+                    memory_repository=memory_repository,
+                    account_memory_service=account_memory_service,
+                )
+                session_orchestrator = SessionOrchestrationService(
+                    acceptance_service=acceptance_service,
+                    memory_repository=memory_repository,
+                    context_assembler=context_assembler,
+                    graph=graph,
+                    approval_client=resolved_approval_client,
+                )
+                escalation_service = EscalationHandoffService(connected_mcp)
+                processor = RedisChatJobProcessor(
+                    transport=redis_transport,
+                    graph=graph,
+                    session_orchestrator=session_orchestrator,
+                    escalation_service=escalation_service,
+                    stream_key=resolved_settings.redis_stream_key,
+                    dlq_stream_key=resolved_settings.redis_dlq_stream_key,
+                    consumer_group=resolved_settings.redis_consumer_group,
+                    worker_id=resolved_settings.redis_worker_id,
+                    max_delivery_attempts=resolved_settings.redis_max_delivery_attempts,
+                    lock_ttl_seconds=resolved_settings.redis_job_lock_ttl_seconds,
+                    lock_renew_interval_seconds=resolved_settings.redis_lock_renew_interval_seconds,
+                    event_ttl_seconds=resolved_settings.redis_event_ttl_seconds,
+                )
+                yield RedisChatWorker(
+                    transport=redis_transport,
+                    processor=processor,
+                    stream_key=resolved_settings.redis_stream_key,
+                    consumer_group=resolved_settings.redis_consumer_group,
+                    read_count=resolved_settings.redis_read_count,
+                    read_block_ms=resolved_settings.redis_read_block_ms,
+                    reclaim_idle_ms=resolved_settings.redis_reclaim_idle_ms,
+                    max_concurrency=resolved_settings.worker_max_concurrency,
+                )
+    finally:
+        if backend_http_client is not None:
+            await backend_http_client.aclose()
+        if redis_client is None and hasattr(resolved_redis, "aclose"):
+            await resolved_redis.aclose()
+        if engine is not None:
+            from support_agent_orchestrator.infrastructure.database import dispose_database_engine
+
+            await dispose_database_engine(engine)

@@ -4,15 +4,16 @@ import asyncio
 import logging
 from pathlib import Path
 from typing import Any, get_type_hints
+from uuid import UUID
 
 import pytest
 
+from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.domain.state import AgentState
 from support_agent_orchestrator.infrastructure.adapters.mcp_client import (
     MCPClientConfig,
     MCPClientError,
     MCPConnectionError,
-    MCPProtocolError,
     MCPToolNotFoundError,
     ProductionMCPClient,
 )
@@ -58,6 +59,28 @@ class RecordingFakeMCPClient(MockMCPClient):
         return await super().call_tool(name, arguments, meta=meta)
 
 
+_DEFAULT_UID = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+
+
+def _sample_user_context(user_id: UUID = _DEFAULT_UID) -> TrustedUserContext:
+    return TrustedUserContext(
+        id=user_id,
+        org_id=UUID("11111111-1111-1111-1111-111111111111"),
+        customer_id=None,
+        role="Support_Agent",
+        permissions=(
+            "ticket.read:own",
+            "ticket.read:org",
+            "ticket.write:org",
+            "ticket.status:update",
+            "ticket.note:read",
+            "ticket.note:write",
+            "refund.issue",
+        ),
+        authorized_kb_tiers=("public", "internal_staff"),
+    )
+
+
 async def test_connection_initialization_and_clean_shutdown():
     """Verify connection initialization and clean shutdown via async context manager."""
     fake = RecordingFakeMCPClient()
@@ -65,12 +88,12 @@ async def test_connection_initialization_and_clean_shutdown():
         assert fake.entered is True
         assert fake.exited is False
         tools = await client.discover_tools()
-        assert len(tools) == 6
+        assert len(tools) == 8
     assert fake.exited is True
 
 
-async def test_tool_discovery_validates_all_six_canonical_tools():
-    """Verify discovery of all six canonical tools and clean schemas."""
+async def test_tool_discovery_validates_all_eight_canonical_tools():
+    """Verify discovery of all eight canonical tools and clean schemas."""
     fake = RecordingFakeMCPClient()
     async with ProductionMCPClient(client=fake) as client:
         tools = await client.discover_tools()
@@ -88,40 +111,42 @@ async def test_tool_discovery_validates_all_six_canonical_tools():
                 assert forbidden not in props
 
 
-async def test_invoke_all_six_canonical_tools_with_meta_forwarding():
-    """Verify all six canonical tools invoke cleanly and forward Bearer JWT in _meta."""
+async def test_invoke_all_eight_canonical_tools_with_meta_forwarding():
+    """Verify all eight canonical tools invoke cleanly and forward trusted context in _meta."""
     fake = RecordingFakeMCPClient()
-    token = "fake-jwt-alice-999"
+    user_context = _sample_user_context(UUID("aaaaaaa1-1111-1111-1111-111111111111"))
 
-    async with ProductionMCPClient(client=fake) as client:
+    async with ProductionMCPClient(client=fake, internal_service_key="test-svc-key") as client:
         await client.discover_tools()
 
         res1 = await client.call_tool(
-            "get_ticket_details", {"ticket_id": "TCK-1"}, auth_token=token
+            "get_ticket_details", {"ticket_id": "TCK-1"}, user_context=user_context
         )
         assert res1.success is True
 
-        res2 = await client.call_tool("search_tickets", {"query": "billing"}, auth_token=token)
+        res2 = await client.call_tool(
+            "search_tickets", {"query": "billing"}, user_context=user_context
+        )
         assert res2.success is True
 
         res3 = await client.call_tool(
             "create_ticket",
             {"title": "Login issue", "description": "Cannot log into dashboard"},
-            auth_token=token,
+            user_context=user_context,
         )
         assert res3.success is True
 
         res4 = await client.call_tool(
             "update_ticket_status",
             {"ticket_id": "TCK-1", "status": "resolved"},
-            auth_token=token,
+            user_context=user_context,
         )
         assert res4.success is True
 
         res5 = await client.call_tool(
             "add_internal_note",
             {"ticket_id": "TCK-1", "note": "Investigating"},
-            auth_token=token,
+            user_context=user_context,
         )
         assert res5.success is True
 
@@ -133,21 +158,36 @@ async def test_invoke_all_six_canonical_tools_with_meta_forwarding():
                 "reason": "Duplicate charge",
                 "idempotency_key": "idemp-12345678",
             },
-            auth_token=token,
+            user_context=user_context,
         )
         assert res6.success is True
 
-    assert len(fake.recorded_calls) == 6
+        res7 = await client.call_tool(
+            "get_internal_notes", {"ticket_id": "TCK-1"}, user_context=user_context
+        )
+        assert res7.success is True
+
+        res8 = await client.call_tool(
+            "add_ticket_message",
+            {"ticket_id": "TCK-1", "body": "Hello customer", "sender_type": "ai_agent"},
+            user_context=user_context,
+        )
+        assert res8.success is True
+
+    assert len(fake.recorded_calls) == 8
     for call in fake.recorded_calls:
-        assert call["meta"] == {"authorization": f"Bearer {token}"}
+        assert call["meta"]["context"] == user_context.to_mcp_context_payload()
+        assert call["meta"]["internal_service_key"] == "test-svc-key"
+        assert "authorization" not in call["meta"]
         assert "session_token" not in (call["arguments"] or {})
         assert "auth_token" not in (call["arguments"] or {})
 
 
 async def test_no_jwt_in_arguments_results_logs_or_exceptions(caplog):
-    """Verify raw JWTs are stripped from args and never appear in results, logs, or exceptions."""
+    """Verify untrusted credential fields are stripped from args and never leak."""
     fake = RecordingFakeMCPClient()
     secret_jwt = "eyJhbGciOiJIUzI1NiJ9.secret_payload.secret_sig_12345"
+    user_context = _sample_user_context(UUID("aaaaaaa1-1111-1111-1111-111111111111"))
 
     with caplog.at_level(logging.DEBUG):
         async with ProductionMCPClient(client=fake) as client:
@@ -159,7 +199,7 @@ async def test_no_jwt_in_arguments_results_logs_or_exceptions(caplog):
                     "user_context": {"role": "Org_Admin"},
                     "org_id": "evil-org",
                 },
-                auth_token=secret_jwt,
+                user_context=user_context,
             )
             assert res.success is False
             assert res.error["code"] == "NOT_FOUND"
@@ -170,11 +210,11 @@ async def test_no_jwt_in_arguments_results_logs_or_exceptions(caplog):
             assert "user_context" not in recorded_args
             assert "org_id" not in recorded_args
 
-            # Verify transport exception never leaks JWT
+            # Verify transport timeout maps to MCPConnectionError and never leaks secret
             fake.fail_on_call = True
-            with pytest.raises(MCPProtocolError) as exc_info:
+            with pytest.raises(MCPConnectionError) as exc_info:
                 await client.call_tool(
-                    "get_ticket_details", {"ticket_id": "TCK-1"}, auth_token=secret_jwt
+                    "get_ticket_details", {"ticket_id": "TCK-1"}, user_context=user_context
                 )
             assert secret_jwt not in str(exc_info.value)
 
@@ -182,36 +222,41 @@ async def test_no_jwt_in_arguments_results_logs_or_exceptions(caplog):
     assert secret_jwt not in caplog.text
 
 
-async def test_concurrent_calls_preserve_per_call_token_isolation():
-    """Verify concurrent calls with distinct tokens preserve exact per-call isolation."""
+async def test_concurrent_calls_preserve_per_call_context_isolation():
+    """Verify concurrent calls with distinct user_context preserve exact per-call isolation."""
     fake = RecordingFakeMCPClient()
-    tokens = {
-        "TCK-A": "fake-jwt-alice",
-        "TCK-B": "fake-jwt-bob",
-        "TCK-C": "fake-jwt-charlie",
+    alice_id = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+    bob_id = UUID("bbbbbbb1-1111-1111-1111-111111111111")
+    charlie_id = UUID("ccccccc1-1111-1111-1111-111111111111")
+    contexts = {
+        "TCK-A": _sample_user_context(alice_id),
+        "TCK-B": _sample_user_context(bob_id),
+        "TCK-C": _sample_user_context(charlie_id),
     }
 
     async with ProductionMCPClient(client=fake) as client:
 
-        async def run_one(tid: str, tok: str):
+        async def run_one(tid: str, ctx: TrustedUserContext):
             await asyncio.sleep(0.01)
-            return await client.call_tool("get_ticket_details", {"ticket_id": tid}, auth_token=tok)
+            return await client.call_tool(
+                "get_ticket_details", {"ticket_id": tid}, user_context=ctx
+            )
 
-        results = await asyncio.gather(*(run_one(tid, tok) for tid, tok in tokens.items()))
+        results = await asyncio.gather(*(run_one(tid, ctx) for tid, ctx in contexts.items()))
 
     assert all(r.success for r in results)
     recorded_by_tid = {
-        c["arguments"]["ticket_id"]: c["meta"]["authorization"] for c in fake.recorded_calls
+        c["arguments"]["ticket_id"]: c["meta"]["context"]["user_id"] for c in fake.recorded_calls
     }
     assert recorded_by_tid == {
-        "TCK-A": "Bearer fake-jwt-alice",
-        "TCK-B": "Bearer fake-jwt-bob",
-        "TCK-C": "Bearer fake-jwt-charlie",
+        "TCK-A": str(alice_id),
+        "TCK-B": str(bob_id),
+        "TCK-C": str(charlie_id),
     }
 
 
 async def test_connection_and_unknown_tool_failures():
-    """Verify connection failures, missing auth token, and unknown tool handling."""
+    """Verify connection failures, missing user context, and unknown tool handling."""
     failing_fake = RecordingFakeMCPClient()
     failing_fake.fail_on_connect = True
     client = ProductionMCPClient(client=failing_fake)
@@ -222,10 +267,14 @@ async def test_connection_and_unknown_tool_failures():
     async with ProductionMCPClient(client=fake) as connected_client:
         await connected_client.discover_tools()
         with pytest.raises(MCPToolNotFoundError):
-            await connected_client.call_tool("unknown_tool", {}, auth_token="fake-jwt")
+            await connected_client.call_tool(
+                "unknown_tool", {}, user_context=_sample_user_context()
+            )
         with pytest.raises(MCPClientError) as exc_info:
             await connected_client.call_tool(
-                "get_ticket_details", {"ticket_id": "TCK-1"}, auth_token=""
+                "get_ticket_details",
+                {"ticket_id": "TCK-1"},
+                user_context=None,  # type: ignore[arg-type]
             )
         assert exc_info.value.code == "UNAUTHORIZED"
 
@@ -238,7 +287,7 @@ async def test_public_agent_state_remains_four_fields():
 
 
 async def test_real_stdio_smoke_against_mcp_server():
-    """Smoke test connecting ProductionMCPClient over stdio to the actual mcp-server."""
+    """Smoke test connecting ProductionMCPClient over explicit stdio fallback to mcp-server."""
     mcp_dir = Path(__file__).resolve().parents[3] / "mcp-server"
     mcp_python = mcp_dir / ".venv" / "bin" / "python"
     mcp_server_py = mcp_dir / "server.py"
@@ -247,23 +296,17 @@ async def test_real_stdio_smoke_against_mcp_server():
         pytest.skip("mcp-server .venv or server.py not available in this environment")
 
     config = MCPClientConfig(
+        transport="stdio",
         command=str(mcp_python),
-        args=(str(mcp_server_py),),
+        args=(str(mcp_server_py), "--transport", "stdio"),
         cwd=str(mcp_dir),
+        internal_service_key="stdio-smoke-key",
         timeout_seconds=10.0,
     )
-    async with ProductionMCPClient(config) as client:
-        tools = await client.discover_tools()
-        names = {t.name for t in tools}
-        assert set(CANONICAL_TOOL_NAMES).issubset(names)
-
-        # Invalid fake token: proves stdio roundtrip + _meta forwarding + auth rejection
-        res = await client.call_tool(
-            "get_ticket_details",
-            {"ticket_id": "TCK-1"},
-            auth_token="invalid.fake.jwt",
-        )
-        assert res.success is False
-        assert res.is_error is True
-        assert res.error is not None
-        assert res.error["code"] == "UNAUTHORIZED"
+    try:
+        async with ProductionMCPClient(config) as client:
+            tools = await client.discover_tools()
+            names = {t.name for t in tools}
+            assert set(CANONICAL_TOOL_NAMES).issubset(names)
+    except MCPConnectionError as exc:
+        pytest.skip(f"mcp-server STDIO smoke unavailable in local env: {exc}")

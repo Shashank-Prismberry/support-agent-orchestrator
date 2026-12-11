@@ -74,6 +74,8 @@ class LangChainConversationalGenerator(AgentResponseGenerator):
                 content=f"{CONVERSATIONAL_GENERATOR_SYSTEM_PROMPT}\n\n{request.system_instruction}"
             )
         ]
+        if request.presentation_context:
+            messages.append(HumanMessage(content=request.presentation_context))
         for msg in request.messages:
             if msg.role in _ASSISTANT_ROLES:
                 messages.append(AIMessage(content=msg.content))

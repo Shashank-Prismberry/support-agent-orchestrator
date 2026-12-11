@@ -48,8 +48,14 @@ async def postgres_acceptor() -> AsyncIterator[
 ]:
     assert TEST_DATABASE_URL is not None
     url = make_url(TEST_DATABASE_URL)
-    if url.drivername != "postgresql+asyncpg" or url.database != "orchestrator_db":
-        pytest.fail("TEST_DATABASE_URL must target orchestrator_db using postgresql+asyncpg")
+    if url.drivername != "postgresql+asyncpg" or url.database not in {
+        "orchestrator_db",
+        "orchestrator_test_db",
+    }:
+        pytest.fail(
+            "TEST_DATABASE_URL must target orchestrator_db or orchestrator_test_db "
+            "using postgresql+asyncpg"
+        )
 
     engine = create_async_engine(
         TEST_DATABASE_URL,
@@ -65,7 +71,10 @@ async def postgres_acceptor() -> AsyncIterator[
                     "WHERE schema_name = 'orchestrator')"
                 )
             )
-            if database_name != "orchestrator_db" or not schema_exists:
+            if (
+                database_name not in {"orchestrator_db", "orchestrator_test_db"}
+                or not schema_exists
+            ):
                 pytest.fail("The configured PostgreSQL test database/schema is not provisioned")
             table_count = await connection.scalar(
                 text(
@@ -81,8 +90,8 @@ async def postgres_acceptor() -> AsyncIterator[
             revision = await connection.scalar(
                 text("SELECT version_num FROM orchestrator.alembic_version")
             )
-            if revision != "20261126_01":
-                pytest.fail("The initial Agent acceptance migration revision is not recorded")
+            if revision not in {"20261126_01", "20261203_02", "20261207_03", "20261207_04"}:
+                pytest.fail("The Agent acceptance migration revision is not recorded")
 
         factory = async_sessionmaker(engine, expire_on_commit=False)
         yield engine, factory, PostgresAtomicRequestAcceptor(factory)
@@ -162,17 +171,17 @@ async def cleanup_scope(
                 idempotency_filters.append(idempotency_records.c.request_id == request_id)
             await session.execute(delete(idempotency_records).where(*idempotency_filters))
             await session.execute(
-                delete(executions).where(
-                    executions.c.org_id == scope.org_id,
-                    executions.c.user_id == scope.user_id,
-                    executions.c.conversation_id == scope.conversation_id,
-                )
-            )
-            await session.execute(
                 delete(session_messages).where(
                     session_messages.c.org_id == scope.org_id,
                     session_messages.c.user_id == scope.user_id,
                     session_messages.c.conversation_id == scope.conversation_id,
+                )
+            )
+            await session.execute(
+                delete(executions).where(
+                    executions.c.org_id == scope.org_id,
+                    executions.c.user_id == scope.user_id,
+                    executions.c.conversation_id == scope.conversation_id,
                 )
             )
 
@@ -226,7 +235,7 @@ async def test_postgres_initial_migration_revision_is_recorded(postgres_acceptor
             text("SELECT version_num FROM orchestrator.alembic_version")
         )
 
-    assert revision == "20261126_01"
+    assert revision in {"20261126_01", "20261203_02", "20261207_03", "20261207_04"}
 
 
 @pytest.mark.asyncio

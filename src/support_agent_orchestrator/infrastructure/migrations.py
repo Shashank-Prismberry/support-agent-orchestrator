@@ -6,7 +6,7 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from support_agent_orchestrator.config.settings import AGENT_DATABASE
+from support_agent_orchestrator.config.settings import AGENT_DATABASE, ALLOWED_AGENT_DATABASES
 from support_agent_orchestrator.infrastructure.database import AGENT_SCHEMA
 
 ALEMBIC_VERSION_TABLE_SCHEMA = AGENT_SCHEMA
@@ -15,7 +15,7 @@ ALEMBIC_VERSION_TABLE_SCHEMA = AGENT_SCHEMA
 def validate_migration_target(database: str, schemas: Sequence[str]) -> None:
     """Fail closed unless the Agent database and schema are already provisioned."""
 
-    if database != AGENT_DATABASE:
+    if database not in ALLOWED_AGENT_DATABASES:
         raise RuntimeError(f"Agent migrations may only target {AGENT_DATABASE}")
     if AGENT_SCHEMA not in schemas:
         raise RuntimeError(

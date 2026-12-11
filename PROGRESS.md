@@ -108,9 +108,9 @@ Historical test counts differ across progress snapshots and completion summaries
 |---|---|---|
 | AGT-1.1 | LangGraph State & Supervisor Node | Complete |
 | AGT-1.2 | Specialized Sub-Agent Nodes | Complete |
-| AGT-2.1 | RAG & MCP Tool Wiring | In progress — MCP tool wiring implemented; RAG retrieval not implemented |
-| AGT-3.1 | Human-in-the-Loop (HITL) Refund Gate | Not started |
-| AGT-3.2 | Graceful RBAC Refusal Handling | Not started |
+| AGT-2.1 | RAG & MCP Tool Wiring | Partially verified / external blocker — 8 canonical MCP tools over Streamable HTTP + `HttpKnowledgeRetriever` (`/v1/kb/retrieve`) implemented in Orchestrator; RAG server `/v1/kb/retrieve` endpoint and Backend `/api/v1/internal/invoices/{id}/refund` remain unimplemented externally |
+| AGT-3.1 | Human-in-the-Loop (HITL) Refund Gate | Complete |
+| AGT-3.2 | Graceful RBAC Refusal Handling | Complete |
 | AGT-4.1 | Adversarial Red-Teaming Suite | Not started |
 | AGT-4.2 | Interactive Demo UI | Not started |
 
@@ -164,3 +164,105 @@ For each completed deliverable/workstream record:
 - suggested commit message.
 
 The user commits and pushes manually.
+
+
+## Memory Milestones (MEM-1 through MEM-2C) — Completed (2026-12-07)
+
+| Milestone | Status | Key Artifacts |
+|---|---|---|
+| MEM-1 — Session Memory Foundation | **Complete** | `20261203_02_session_memory.py`, `ports/memory.py`, `infrastructure/memory.py`, `application/session_orchestration.py`, `application/ingress.py` (`handle_session_turn`), `graph/production.py` (`build_production_request_service`) |
+| MEM-2A — Metadata & Historical Retrieval | **Complete** | `domain/memory.py` (`PersistedSessionMessage`), `load_messages_with_metadata()`, `search_conversation_messages()` |
+| MEM-2B — Mode-Neutral Context Assembly | **Complete** | `application/context_assembly.py` (`ContextAssemblyService`, `extract_search_terms()`, limits: 6 recent / 3 historical / 9 max / 8,000 chars / 10 terms) |
+| MEM-2B.1 — Test Coverage Completion | **Complete** | `tests/unit/test_context_assembly.py` (10 passed) |
+| MEM-2C — Production Wiring | **Complete** | `SessionOrchestrationService` wired with `ContextAssemblyService` in `graph/production.py`; final test-coverage closure in `tests/unit/test_session_orchestration.py` |
+| MEM-3 — Account-Level Long-Term Memory | **Complete** | MEM-3A–3D complete (`domain/account_memory.py`, `ports/account_memory.py`, `20261207_03_account_preferences.py`, `infrastructure/account_memory.py`, `application/account_memory.py`, `context_assembly.py`, `workflow.py`, `production.py`) |
+| MEM-3A — Domain & Repository Contract | **Complete** | `domain/account_memory.py`, `ports/account_memory.py` (`TrustedAccountScope`, `AccountPreference`, `response_tone` & `preferred_language` only) |
+| MEM-3B — PostgreSQL Repository & Migration | **Complete** | `20261207_03_account_preferences.py`, `infrastructure/account_memory.py` (`orchestrator.account_preferences`, atomic upsert, scoped delete) |
+| MEM-3C — Account Memory Application Service | **Complete** | `application/account_memory.py` (`AccountMemoryService`, explicit `save_confirmed_preference()`, no LLM/graph dependency) |
+| MEM-3D — Context & Graph Integration | **Complete** | `ContextAssemblyService.assemble_full_context()`, `InternalGraphInput`, private `_WorkflowState`, `format_account_preferences_context()`, `graph/production.py` |
+
+**Latest verified snapshot (2026-12-07, AGT-3.2 Graceful RBAC Refusal Handling):**
+- Offline unit suite (`tests/unit -k "not test_real_stdio_smoke_against_mcp_server"`): **1,003 passed, 1 deselected** (includes `tests/unit/test_rbac_refusal.py`: **14 passed**, `tests/unit/test_api_app.py`: **7 passed**, `tests/unit/test_specialists.py`, `tests/unit/test_specialist_executor.py`, `tests/unit/test_response_synthesis.py`, `tests/unit/test_prompts.py`)
+- Ruff lint (`ruff check src tests migrations`): **Passed**
+- Compileall (`python -m compileall -q src tests migrations`): **Passed**
+- PostgreSQL & live integration (not re-run during AGT-3.2 Task 3; last verified 2026-12-07 during HTTP Security Remediation & AGT-3.1 live check): **32 passed** against isolated `orchestrator_test_db` (revision `20261207_04`), and earlier controlled live verification status remains `LIVE INTEGRATION VERIFIED — REFUND EXECUTION NOT TESTED` (`docs/AGT_3_1_LIVE_INTEGRATION_RESULTS.md`).
+
+## Shared Team Contract v4.1 Orchestrator Migration — Implemented & Offline Verified (2026-12-11)
+
+- **MCP Streamable HTTP & zero-JWT context propagation:** `infrastructure/adapters/mcp_client.py` replaces production STDIO with `fastmcp.client.transports.StreamableHttpTransport` (`/mcp`), injecting `X-User-Context`, `X-Internal-Service-Key`, and `Idempotency-Key` headers (plus `_meta` parity) via `ContextVar`-scoped `httpx2` hooks, session refcounting, probe filtering, and no raw JWT forwarding (`config/settings.py` defaults `MCP_TRANSPORT=streamable_http`). `STDIO` remains an explicit dev fallback (`MCP_TRANSPORT=stdio`).
+- **8 canonical MCP tools & allowlists:** `domain/tool_contract.py` and `infrastructure/adapters/mock_mcp.py` define all eight v4.1 tools (`get_ticket_details`, `search_tickets`, `create_ticket`, `update_ticket_status`, `get_internal_notes`, `add_internal_note`, `add_ticket_message`, `issue_refund`). `SPECIALIST_TOOL_ALLOWLISTS["triage"]` includes `get_internal_notes` and `add_ticket_message`; `billing` remains `{"issue_refund"}`; `knowledge` remains `frozenset()`.
+- **Operation-level idempotency:** `execution_idempotency_scope` and `derive_operation_idempotency_key` (`application/specialist_executor.py`) derive deterministic `{job_id}:{operation_id}` keys inside executions without fabricating random keys.
+- **Redis Streams worker & atomic SSE events:** `domain/redis_jobs.py`, `ports/redis.py`, `infrastructure/adapters/redis_streams.py`, `application/worker.py`, `worker.py`, and `graph/production.py` (`production_worker_lifespan`) implement `stream:chat_jobs` (`orchestrator_workers`, `XAUTOCLAIM` >60s, `job:lock:{job_id}` NX/EX 120 with owner-checked Lua 30s heartbeat/release, `job:result:{job_id}` deduplication, `stream:chat_jobs:dlq` after >3 deliveries, atomic `MULTI/EXEC` event history + Pub/Sub publish + `XACK` after terminal events, and `hitl_required` events without raw JWTs).
+- **Escalation handoff & copilot isolation:** `application/escalation.py` (`EscalationHandoffService`) creates escalation tickets once idempotently and copies public `customer`/`ai_agent` turns via `add_ticket_message`, while `domain/checkpointing.py`, `domain/redis_jobs.py`, `application/session_orchestration.py`, and `application/prompts.py` enforce permission-based copilot gating and isolate copilot DB scopes/checkpoints/threads from customer escalation.
+- **External RAG HTTP client:** `infrastructure/adapters/rag_client.py` (`HttpKnowledgeRetriever`) forwards `X-Org-ID`, `X-Authorized-Tiers`, and `Bearer <RAG_SERVICE_TOKEN>` to `POST /v1/kb/retrieve`, filters widened tiers defensively, and fails closed when unconfigured or 404/503.
+- **Added dependency:** `redis>=5.2.0` (`redis==8.2.0` in `.venv`) added to `pyproject.toml` and `uv.lock`.
+- **External blockers (outside Orchestrator):** `mcp-server/config.py` defaults `INTERNAL_SERVICE_KEY=""` with `ALLOW_META_CONTEXT=true` (Orchestrator itself fails closed); `mcp-server/.venv` lacks `psycopg`; `support_ai-backend` lacks `POST /api/v1/internal/invoices/{id}/refund`; `Rag-pipeline-customer-support` does not yet expose `POST /v1/kb/retrieve`.
+- **Note on local `docs/CONTRACTS.md`:** Left unmodified (`v3.0`) per repository ownership rules while aligning Orchestrator code to Shared Team Contract v4.1 (`support_ai-backend/docs/CONTRACTS.md`, `mcp-server/CONTRACTS.md`).
+
+## AGT-3.2 — Graceful RBAC Refusal Handling — Complete (2026-12-07)
+
+- **Task 1 — Downstream error sanitization & centralized refusal mapping:** Added `_CUSTOMER_SAFE_ERROR_MESSAGES` and `format_safe_error_message()` in `application/specialists.py`, with explicit `CONFLICT` (`409`) handling and generic safe fallback for unknown codes. Updated `SpecialistTaskDispatcher._execute_mcp_tool_call()` (`application/specialist_executor.py`) so raw downstream MCP/Backend messages never enter `TaskResult.summary`, while preserving structured `safe_error_code`. Focused unit tests: **146 passed**; Ruff clean.
+- **Task 2 — Deep-mode synthesis & prompt hardening:** Updated `format_deterministic_fallback()` and `build_synthesis_prompt()` (`application/response_synthesis.py`) to reuse `format_safe_error_message()`, distinguish `FORBIDDEN`/`UNAUTHORIZED`/`NOT_FOUND`/`CONFLICT`/`REQUIRES_APPROVAL`/`VALIDATION_ERROR`/`*_UNAVAILABLE`, scrub failed task summaries before entering synthesis prompts, and separate succeeded vs failed tasks in `partial_failure`. Hardened `build_synthesis_system_instruction()` and `build_specialist_instruction()` (`application/prompts.py`) against retries, alternate-tool bypasses, internal-detail disclosure, and false-success claims. Focused unit tests: **92 passed**; Ruff clean.
+- **Task 3 — Full negative authorization test suite:** Added `tests/unit/test_rbac_refusal.py` (**14 passed**) and extended `tests/unit/test_api_app.py` (**7 passed**, **21 passed** combined). Verified all eight `docs/CONTRACTS.md` §8 negative scenarios (cross-tenant ticket `404`, cross-tenant KB boundary, staff privilege escalation `403`, customer internal notes `403`, customer closing other's ticket `404`, customer reopening own ticket `403`, unapproved refund `> $100` `REQUIRES_APPROVAL`, tampered/replayed approval token `403`), Quick/Context/Deep mode behavior, API error envelopes (`401`/`403`/`404`/`409`/`422`/`500`/`503`), zero retries/alternate tools after `FORBIDDEN`, and zero raw-error leakage. No production files required changes during Task 3.
+- **Known limitations:**
+  1. `retrieve_kb` integration remains unimplemented under **AGT-2.1** (remains In progress); Contract §8 Scenario 2 was tested at the aggregation/fallback boundary with synthetic results, not end-to-end through a live RAG/MCP `retrieve_kb` adapter.
+  2. Live Backend seed data currently grants `refund.issue` to `Bob`, whereas `docs/CONTRACTS.md` §8 expects `Bob` to lack it; tests use a permission-explicit `Bob` fixture without `refund.issue` (permission-based, never role-name-based).
+  3. PostgreSQL (`orchestrator_test_db`) and live integration tests were not re-run during Task 3; live refund execution remains untested without a disposable `support_ai_test_db`.
+
+## Orchestrator HTTP Security Remediation — Complete (2026-12-07)
+
+- **HITL-1 (`FIXED`):** `SessionOrchestrationService.submit_refund_decision()` (`application/session_orchestration.py`) enforces `refund.issue` (or `*`) permission (`RefundApprovalAuthorizationError` -> `403 FORBIDDEN`), resolves the execution's original owner scope via `resolve_waiting_execution_scope()` (`ports/memory.py`, `infrastructure/memory.py`) scoped by `(execution_id, org_id, conversation_id)`, and derives `thread_id` from the execution owner's `user_id` while keeping the approver's `auth_token` request-scoped.
+- **HITL-2 (`FIXED`):** `submit_refund_decision()` atomically claims `waiting_for_approval -> running` via `claim_waiting_for_approval()` **before** reading `aget_state()` or calling `HttpRefundApprovalClient.approve_refund()`. Any pre-resume failure releases the claim back to `waiting_for_approval` via `mark_waiting_for_approval(..., lease_owner=claim_owner)`.
+- **REC-1 (`FIXED`):** Removed the unsafe public `POST /api/v1/executions/{execution_id}/recover` endpoint from `api/app.py`, `api/schemas.py`, and `AuthenticatedRequestService`. Internal recovery (`recover_abandoned_turn` + `resume_recovered_turn`) remains intact inside `SessionOrchestrationService`.
+- **CONTRACT-1, CONTRACT-2, CONTRACT-3 & LIFE-1 (`FIXED`):** Added Contract v3.0 handlers for `RequestValidationError` (sanitized `details`) and `StarletteHTTPException`; sanitized `X-Request-ID` against `^[A-Za-z0-9._-]{1,64}$`; replaced the broad `ValueError` handler with `RefundApprovalDecisionError`; set `setup_checkpointer=False` in the API lifespan; and added checkpointer pool health to `/health/ready`.
+
+## Orchestrator HTTP API & Production Backend Adapters — Complete (2026-12-07)
+
+- **Backend HTTP adapters:** `infrastructure/adapters/backend_client.py` implements `create_backend_http_client`, `HttpIdentityResolver` (`GET /auth/me` via `IdentityResolver`), and `HttpRefundApprovalClient` (`POST /invoices/{invoice_id}/approve-refund` via `RefundApprovalClient`) with pooled `httpx.AsyncClient` lifecycle, configured timeouts, and strict error mapping (`401` -> `IdentityResolutionError`, `403` -> `BackendAuthorizationError`, `404` -> `BackendNotFoundError`, `400/422` -> `BackendValidationError`, `5xx`/network/timeout -> `BackendUnavailableError`).
+- **Settings & env vars:** `config/settings.py` adds `BACKEND_BASE_URL` (default `http://localhost:8000/api/v1`) and `BACKEND_TIMEOUT_SECONDS` (default `10.0`), alongside existing `DATABASE_URL`, `GROQ_API_KEY`, and `MCP_SERVER_COMMAND`.
+- **Application & composition wiring:** `SessionOrchestrationService` (`application/session_orchestration.py`) accepts optional `approval_client` to auto-fetch `approval_token` from Backend on `decision="approved"` when omitted, plus `get_turn_status()` (`SessionTurnStatusResult`). `AuthenticatedRequestService` (`application/ingress.py`) adds `get_execution_status()` and `recover_abandoned_turn()`, and propagates `BackendUnavailableError` cleanly without downgrading 503 to 401. `build_production_request_service()` (`graph/production.py`) accepts and wires `approval_client`.
+- **FastAPI HTTP transport:** `api/schemas.py` and `api/app.py` (`create_app`, `app`) expose:
+  - `GET /health/live` (`{"status": "alive"}`)
+  - `GET /health/ready` (`{"status": "ready"}` or `503 SERVICE_UNAVAILABLE` when DB readiness check fails)
+  - `POST /api/v1/sessions/turns`
+  - `POST /api/v1/executions/{execution_id}/refund-decision`
+  - `GET /api/v1/executions/{execution_id}?conversation_id=...`
+  - `POST /api/v1/executions/{execution_id}/recover`
+  Includes `X-Request-ID` correlation middleware and Contract v3.0 §3.A error envelopes (`{"error": {"code", "message", "details"}}`).
+- **Run instructions:** `uv run uvicorn support_agent_orchestrator.api.app:app --host 0.0.0.0 --port 8001` (with `DATABASE_URL`, `GROQ_API_KEY`, `MCP_SERVER_COMMAND`, `BACKEND_BASE_URL`, `BACKEND_TIMEOUT_SECONDS` configured).
+- **Known limitations:** Verified via `httpx.MockTransport` and `httpx.ASGITransport` against deterministic fakes and PostgreSQL `orchestrator_test_db`; live end-to-end execution against running Backend/MCP/Groq services was not performed, and no disposable `support_ai_test_db` exists for live refund testing.
+
+## AGT-3.1 — Human-in-the-Loop (HITL) Refund Gate — Complete (2026-12-07)
+
+- **Approval domain & ports:** `domain/approval.py` (`PendingRefundApproval`, `RefundApprovalDecision`, `REFUND_APPROVAL_THRESHOLD = Decimal("100.00")`), `ports/approval.py` (`ApprovedRefundToken`, `RefundApprovalClient`).
+- **ContextVar token isolation:** `application/specialist_executor.py` adds `_REQUEST_APPROVAL_TOKEN` (`request_approval_token()`, `get_request_approval_token()`). `approval_token` remains in `FORBIDDEN_LLM_TOOL_ARGUMENTS`, never enters `AgentState`, `_WorkflowState`, LangGraph checkpoints, prompts, or logs, and is injected into `issue_refund` MCP arguments only from the ContextVar after resumption.
+- **LangGraph interrupt & resume:** `application/specialists.py` (`SpecialistNode._execute_tool_decision`) interrupts via `langgraph.types.interrupt(...)` for `issue_refund` > `$100.00` when running inside a LangGraph runnable without an active approval token. Rejection returns a terminal non-refund message (`approval_status="rejected"`) without calling `issue_refund`.
+- **Execution lease release & atomic claim:** `mark_waiting_for_approval()` releases the worker lease while awaiting human decision; `claim_waiting_for_approval()` atomically claims `waiting_for_approval -> running` under the conversation advisory lock with a new `approval:<uuid4>` lease owner, preventing concurrent duplicate approvals/resumes.
+- **Ingress & session orchestration:** `SessionOrchestrationService.submit_refund_decision()` and `AuthenticatedRequestService.submit_refund_decision()` authenticate the caller, require a Backend-issued `approval_token` on approval, bind both `request_auth_token` and `request_approval_token`, resume via `OrchestrationGraph.aresume()`, and complete/fail/cancel with mandatory `lease_owner` fencing.
+- **Backend & MCP:** Verified against existing `support_ai-backend/app/api/v1/invoices.py` (`POST /api/v1/invoices/{invoice_id}/approve-refund` + `POST /api/v1/invoices/{invoice_id}/refund` HMAC-SHA256 single-use consumption) and `mcp-server/tools/tickets.py` (`issue_refund`); no Backend or MCP code changes were required. Live Backend/MCP HTTP calls remain unexecuted in this offline/isolated test pass.
+
+## PostgreSQL LangGraph Checkpointing & Execution Recovery Foundation (Pre-AGT-3.1) — Complete (2026-12-07)
+
+- **Checkpointer adapter & lifecycle:** `infrastructure/checkpointing.py` (`PostgresCheckpointerManager`, `postgres_checkpointer_lifespan`, `create_checkpoint_pool`, `normalize_postgres_checkpoint_dsn`) using `langgraph-checkpoint-postgres==3.2.1` (`AsyncPostgresSaver`) and `psycopg-pool` pinned to `search_path=orchestrator` (`checkpoint_migrations`, `checkpoints`, `checkpoint_blobs`, `checkpoint_writes` in `orchestrator` schema only).
+- **Thread identity & isolation:** `domain/checkpointing.py` (`derive_thread_id()`, `validate_thread_id_for_scope()`) derives opaque UUIDv5 `thread_id`s from `TrustedRequestScope(org_id, user_id, conversation_id)`.
+- **Graph & production wiring:** `build_orchestration_graph(..., checkpointer=...)`, `OrchestrationGraph.ainvoke()` passing `config={"configurable": {"thread_id": ...}}` when checkpointing is enabled, `InternalGraphInput.thread_id` (excluded from 4-field `AgentState`), `SessionOrchestrationService` deriving `thread_id`, and `production_orchestration_lifespan()` / `build_production_request_service()` in `graph/production.py`.
+- **Sensitive-data protection:** `request_auth_token` remains in ContextVar only; unit test `test_graph_with_checkpointer_requires_thread_id_and_excludes_secrets` verifies zero raw JWTs/credentials in persisted checkpoints or metadata.
+- **Execution recovery & stale-worker fencing (CHK-F1–F4 resolved):** `migrations/versions/20261207_04_execution_recovery.py` adds `lease_owner`, `lease_expires_at`, `updated_at`, and `ix_executions_scope_status_lease` to `orchestrator.executions`. `mark_running()` assigns a unique `exec:<uuid4>` ownership token and PostgreSQL `NOW() + make_interval(...)` expiry (`DEFAULT_EXECUTION_LEASE_SECONDS = 150.0` = `workflow_deadline_seconds` + 30s buffer). `complete_turn()`, `mark_failed()`, `mark_cancelled()`, and `renew_lease()` enforce `lease_owner` atomically and raise `StaleLeaseError` on ownership loss. `SessionMemoryRepository` (`ports/memory.py`) and `SessionOrchestrationService.recover_abandoned_turn()` coordinate `recover_abandoned_execution()` under the conversation advisory lock (`ExecutionRecoveryResult`), atomically rotating `lease_owner` on `checkpoint_available` or marking `failed` when no checkpoint exists. `OrchestrationGraph.aget_state()` and `aresume()` support loading and resuming checkpointed executions without restarting `START`.
+- **Unblocked:** **AGT-3.1 (HITL Refund Gate)** persistence prerequisite is now in place; AGT-3.1 itself remains **Not started**.
+
+**MEM-3 implementation summary:**
+- **Domain & validation:** Trusted `(org_id, user_id)` scope, only `response_tone` and `preferred_language`, deterministic validation, immutable models, and explicit confirmation invariant.
+- **Persistence:** Dedicated `orchestrator.account_preferences` table in `orchestrator_db.orchestrator`, scoped uniqueness on `(org_id, user_id, preference_key)`, atomic upsert, scoped delete/delete-all, no embeddings/vectors.
+- **Application service:** `AccountMemoryService` over `AccountMemoryRepository` with no graph or LLM dependency.
+- **Context & graph integration:** Account preferences retrieved separately (max 10, 1,500-char budget) alongside unchanged session history (6 recent, 3 historical, 9 max, 8,000-char budget); carried on `InternalGraphInput` and private `_WorkflowState` (public `AgentState` remains strictly 4 fields); exposed as untrusted presentation-only data solely to conversational, specialist response, and Deep synthesis paths; account-memory retrieval fails open inside its isolated boundary while session-history failure behavior and completed duplicate replay skip remain unchanged; no autonomous preference persistence.
+
+**MEM-3 closure audit verdict:** **PASS WITH MINOR GAPS — Closure acceptable with documented follow-ups** (non-blocking):
+1. Optional hardening: project only public `AgentState` keys before passing state to `Supervisor.aroute()` in `_async_supervisor`, rather than passing the full private `_WorkflowState`.
+2. Optional test coverage: add an explicit `SpecialistTaskDispatcher` / MCP tool-call spy assertion proving account preferences never enter tool arguments.
+3. Optional test coverage: add a context-assembly test for corrupted or invalid preference data returned by the repository.
+4. Deferred integration: user-facing preference confirmation UI/API.
+5. Deferred integration: Backend-owned organization-offboarding purge contract and integration.
+
+**MEM-2C test-coverage closure (complete):**
+1. `test_context_assembly_failure_marks_execution_failed`: Simulates `ContextAssemblyService.assemble_context()` raising a `RuntimeError` after execution is marked running; verifies `mark_running()` and `mark_failed()` receive the exact execution ID and trusted request scope, the graph is not invoked, and the original exception propagates.
+2. `test_completed_duplicate_replays_without_invoking_graph`: Explicitly spies on `ContextAssemblyService.assemble_context()`; verifies the persisted response is returned, context assembly and graph execution are not invoked, no additional AI response is persisted, and no status transitions occur.

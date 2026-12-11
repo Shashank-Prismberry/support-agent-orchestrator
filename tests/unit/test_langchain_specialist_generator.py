@@ -5,14 +5,15 @@ import json
 import logging
 from typing import Any
 from unittest.mock import MagicMock
+from uuid import UUID
 
 import pytest
 
 from support_agent_orchestrator.application.specialist_executor import (
     SpecialistTaskDispatcher,
-    request_auth_token,
 )
 from support_agent_orchestrator.application.specialists import SpecialistExecutionError
+from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.domain.planning import SpecialistName
 from support_agent_orchestrator.infrastructure.adapters.llm import ChatModelFactory
 from support_agent_orchestrator.infrastructure.adapters.specialist_generator import (
@@ -67,26 +68,51 @@ class _FakeMCPResult:
 class _FakeMCPClient:
     def __init__(self, result: _FakeMCPResult | None = None) -> None:
         self._result = result or _FakeMCPResult(success=True, data={"ticket_id": "TCK-1"})
-        self.calls: list[tuple[str, dict[str, Any], str | None]] = []
+        self.calls: list[tuple[str, dict[str, Any], TrustedUserContext]] = []
 
     async def call_tool(
-        self, tool_name: str, arguments: dict[str, Any], *, auth_token: str | None = None
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        user_context: TrustedUserContext,
+        idempotency_key: str | None = None,
     ) -> _FakeMCPResult:
-        self.calls.append((tool_name, arguments, auth_token))
+        self.calls.append((tool_name, arguments, user_context))
         return self._result
+
+
+_DEFAULT_UID = UUID("11111111-1111-1111-1111-111111111111")
+
+
+def _sample_user_context(user_id: UUID = _DEFAULT_UID) -> TrustedUserContext:
+    return TrustedUserContext(
+        id=user_id,
+        org_id=UUID("22222222-2222-2222-2222-222222222222"),
+        customer_id=None,
+        role="Support_Agent",
+        permissions=("ticket.read:org", "refund.issue"),
+        authorized_kb_tiers=("public",),
+    )
 
 
 def _task_request(
     specialist: SpecialistName = "triage",
     objective: str = "Check ticket TCK-1",
     task_id: str = "t1",
+    *,
+    user_context: TrustedUserContext | None = None,
+    use_default_context: bool = True,
 ) -> SpecialistTaskRequest:
+    resolved = (
+        _sample_user_context() if (user_context is None and use_default_context) else user_context
+    )
     return SpecialistTaskRequest(
         task_id=task_id,
         specialist=specialist,
         objective=objective,
         expected_outputs=("Provide factual outcome",),
-        user_context=None,
+        user_context=resolved,
     )
 
 
@@ -152,12 +178,14 @@ async def test_triage_no_tool_and_allowed_tool_with_evidence() -> None:
         _FakeMCPResult(success=True, data={"ticket_id": "TCK-101", "status": "open"})
     )
     dispatcher_tool = SpecialistTaskDispatcher(triage=tool_gen, mcp_client=mcp)
-    with request_auth_token(SECRET_JWT):
-        res2 = await dispatcher_tool.execute(_task_request("triage"))
+    res2 = await dispatcher_tool.execute(_task_request("triage"))
     assert res2.status == "succeeded"
     assert len(res2.evidence) == 1
     assert res2.evidence[0].identifier == "TCK-101"
-    assert mcp.calls == [("get_ticket_details", {"ticket_id": "TCK-101"}, SECRET_JWT)]
+    assert len(mcp.calls) == 1
+    assert mcp.calls[0][0] == "get_ticket_details"
+    assert mcp.calls[0][1] == {"ticket_id": "TCK-101"}
+    assert mcp.calls[0][2].id == UUID("11111111-1111-1111-1111-111111111111")
 
 
 async def test_provider_and_invalid_output_errors_never_leak_secrets(
@@ -263,8 +291,7 @@ async def test_tool_security_and_allowlists_enforced(
     )
     mcp = _FakeMCPClient()
     dispatcher = SpecialistTaskDispatcher(default_generator=gen, mcp_client=mcp)
-    with request_auth_token(SECRET_JWT):
-        res = await dispatcher.execute(_task_request(specialist))
+    res = await dispatcher.execute(_task_request(specialist))
     assert res.status == "failed"
     assert res.safe_error_code == expected_code
     assert mcp.calls == []
@@ -286,7 +313,7 @@ async def test_missing_auth_fails_closed() -> None:
     )
     mcp = _FakeMCPClient()
     dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp)
-    res = await dispatcher.execute(_task_request("triage"))
+    res = await dispatcher.execute(_task_request("triage", use_default_context=False))
     assert res.status == "failed"
     assert res.safe_error_code == "UNAUTHORIZED"
     assert mcp.calls == []
@@ -317,8 +344,7 @@ async def test_refund_approval_gate_and_failed_mcp_no_fabricated_evidence() -> N
         _FakeMCPResult(success=True, data={"invoice_id": "INV-9", "amount": "50.00"})
     )
     dispatcher = SpecialistTaskDispatcher(billing=over_gen, mcp_client=mcp)
-    with request_auth_token(SECRET_JWT):
-        res_over = await dispatcher.execute(_task_request("billing"))
+    res_over = await dispatcher.execute(_task_request("billing"))
     assert res_over.status == "failed"
     assert res_over.safe_error_code == "REQUIRES_APPROVAL"
     assert mcp.calls == []
@@ -343,8 +369,7 @@ async def test_refund_approval_gate_and_failed_mcp_no_fabricated_evidence() -> N
         ),  # type: ignore[arg-type]
     )
     dispatcher_ok = SpecialistTaskDispatcher(billing=under_gen, mcp_client=mcp)
-    with request_auth_token(SECRET_JWT):
-        res_ok = await dispatcher_ok.execute(_task_request("billing"))
+    res_ok = await dispatcher_ok.execute(_task_request("billing"))
     assert res_ok.status == "succeeded"
     assert len(res_ok.evidence) == 1
     assert res_ok.evidence[0].source_type == "invoice"
@@ -353,15 +378,14 @@ async def test_refund_approval_gate_and_failed_mcp_no_fabricated_evidence() -> N
         _FakeMCPResult(success=False, error={"code": "NOT_FOUND", "message": "Invoice not found"})
     )
     dispatcher_fail = SpecialistTaskDispatcher(billing=under_gen, mcp_client=fail_mcp)
-    with request_auth_token(SECRET_JWT):
-        res_fail = await dispatcher_fail.execute(_task_request("billing"))
+    res_fail = await dispatcher_fail.execute(_task_request("billing"))
     assert res_fail.status == "failed"
     assert res_fail.safe_error_code == "NOT_FOUND"
     assert res_fail.evidence == ()
 
 
 async def test_concurrent_request_auth_isolation() -> None:
-    """Concurrent requests using request_auth_token keep their tokens isolated."""
+    """Concurrent requests keep their TrustedUserContext values isolated."""
     gen = LangChainSpecialistGenerator(
         specialist="triage",
         chat_model=_FakeChatModel(
@@ -377,14 +401,17 @@ async def test_concurrent_request_auth_isolation() -> None:
     mcp = _FakeMCPClient()
     dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp)
 
-    async def _run(tok: str) -> None:
-        with request_auth_token(tok):
-            await asyncio.sleep(0.01)
-            await dispatcher.execute(_task_request("triage"))
+    async def _run(uid: UUID) -> None:
+        await asyncio.sleep(0.01)
+        await dispatcher.execute(
+            _task_request("triage", user_context=_sample_user_context(user_id=uid))
+        )
 
-    await asyncio.gather(_run("jwt-user-a"), _run("jwt-user-b"))
-    tokens_seen = {call[2] for call in mcp.calls}
-    assert tokens_seen == {"jwt-user-a", "jwt-user-b"}
+    uid_a = UUID("aaaaaaa1-1111-1111-1111-111111111111")
+    uid_b = UUID("bbbbbbb1-1111-1111-1111-111111111111")
+    await asyncio.gather(_run(uid_a), _run(uid_b))
+    users_seen = {call[2].id for call in mcp.calls}
+    assert users_seen == {uid_a, uid_b}
 
 
 async def test_specialist_generator_uses_default_structured_output() -> None:
