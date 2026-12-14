@@ -32,6 +32,7 @@ from support_agent_orchestrator.domain.context import (
     InvalidTrustedContextPayloadError,
     TrustedUserContext,
 )
+from support_agent_orchestrator.domain.execution import EvidenceRef, TaskResult
 from support_agent_orchestrator.domain.knowledge import KnowledgeAccessScope
 from support_agent_orchestrator.domain.planning import WorkflowResult
 from support_agent_orchestrator.domain.redis_jobs import (
@@ -832,6 +833,117 @@ async def test_escalation_handoff_and_copilot_isolation() -> None:
         "active_agent",
         "approval_status",
     }
+
+
+async def test_worker_handoffs_transcript_on_direct_create_ticket_customer_only() -> None:
+    recorded: list[tuple[str, dict[str, Any], str | None]] = []
+
+    class _EscMCPClient:
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, Any] | None = None,
+            *,
+            user_context: TrustedUserContext,
+            idempotency_key: str | None = None,
+        ) -> Any:
+            recorded.append((name, dict(arguments or {}), idempotency_key))
+
+            class _Res:
+                success = True
+                is_error = False
+                error = None
+                data = {"id": "TCK-DIRECT-1"}
+
+            return _Res()
+
+    class _NoopGraph:
+        async def ainvoke(self, graph_input: Any) -> WorkflowResult:
+            raise AssertionError("not called in unit test")
+
+    processor = RedisChatJobProcessor(
+        transport=_FakeRedisTransport(),
+        graph=_NoopGraph(),  # type: ignore[arg-type]
+        escalation_service=EscalationHandoffService(_EscMCPClient()),  # type: ignore[arg-type]
+    )
+    customer_ctx = _customer_context()
+    state_user = {
+        "id": str(customer_ctx.id),
+        "email": customer_ctx.email,
+        "full_name": customer_ctx.full_name,
+        "org_id": str(customer_ctx.org_id),
+        "customer_id": str(customer_ctx.customer_id),
+        "role": customer_ctx.role,
+        "permissions": list(customer_ctx.permissions),
+        "authorized_kb_tiers": list(customer_ctx.authorized_kb_tiers),
+    }
+    direct_result = WorkflowResult(
+        state={
+            "messages": [
+                HumanMessage(content="My login keeps failing."),
+                AIMessage(content="I created ticket TCK-DIRECT-1 for our team."),
+                AIMessage(
+                    content="INTERNAL COPILOT NOTE",
+                    additional_kwargs={"is_private_copilot": True},
+                ),
+            ],
+            "user_context": state_user,
+            "active_agent": "triage",
+            "approval_status": "not_required",
+        },
+        disposition="conversational",
+        last_task_result=TaskResult(
+            task_id="t-create",
+            status="succeeded",
+            summary="Created ticket",
+            evidence=(
+                EvidenceRef(
+                    source_type="ticket",
+                    identifier="TCK-DIRECT-1",
+                    summary="MCP create_ticket result for ticket TCK-DIRECT-1.",
+                ),
+            ),
+        ),
+    )
+
+    cust_job = RedisJobPayload(
+        job_id=uuid4(),
+        thread_id=uuid4(),
+        message="My login keeps failing.",
+        context=customer_ctx,
+        created_at="2026-12-10T10:00:00Z",
+        mode="customer",
+    )
+    escalated_id = await processor._maybe_escalate(
+        job=cust_job,
+        channel="customer",
+        workflow_result=direct_result,
+    )
+    assert escalated_id == "TCK-DIRECT-1"
+    assert [r[0] for r in recorded] == ["add_ticket_message", "add_ticket_message"]
+    assert recorded[0][1]["ticket_id"] == "TCK-DIRECT-1"
+    assert recorded[0][1]["sender_type"] == "customer"
+    assert recorded[0][1]["body"] == "My login keeps failing."
+    assert recorded[1][1]["sender_type"] == "ai_agent"
+    assert recorded[1][1]["body"] == "I created ticket TCK-DIRECT-1 for our team."
+    assert recorded[1][2] == f"{cust_job.job_id}:escalation:msg:1"
+
+    recorded.clear()
+    copilot_job = RedisJobPayload(
+        job_id=uuid4(),
+        thread_id=uuid4(),
+        message="Summarize this for me",
+        context=_agent_context(),
+        created_at="2026-12-10T10:00:00Z",
+        mode="copilot",
+    )
+    copilot_escalated = await processor._maybe_escalate(
+        job=copilot_job,
+        channel="copilot",
+        workflow_result=direct_result,
+    )
+    assert copilot_escalated is None
+    assert recorded == []
 
 
 # ---------------------------------------------------------------------------

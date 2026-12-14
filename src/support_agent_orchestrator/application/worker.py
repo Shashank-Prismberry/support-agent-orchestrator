@@ -160,6 +160,26 @@ def _extract_ticket_id_from_evidence(workflow_result: WorkflowResult) -> str | N
     return None
 
 
+def _extract_created_ticket_id_from_evidence(workflow_result: WorkflowResult) -> str | None:
+    """Detect a ticket newly created via direct `create_ticket` tool execution."""
+    sources = []
+    last_task = getattr(workflow_result, "last_task_result", None)
+    if last_task is not None:
+        sources.extend(getattr(last_task, "evidence", ()) or ())
+    outcome = getattr(workflow_result, "aggregated_outcome", None)
+    if outcome is not None:
+        sources.extend(getattr(outcome, "evidence", ()) or ())
+    for ref in sources:
+        summary = str(getattr(ref, "summary", "") or "")
+        if (
+            getattr(ref, "source_type", None) == "ticket"
+            and getattr(ref, "identifier", None)
+            and summary.startswith("MCP create_ticket result for ticket ")
+        ):
+            return str(ref.identifier)
+    return None
+
+
 def _chunk_reply_tokens(text: str, *, words_per_chunk: int = 8) -> list[str]:
     """Split a completed reply into SSE `token` frames post-inference.
 
@@ -580,6 +600,38 @@ class RedisChatJobProcessor:
         clean_job_id = str(job.job_id)
         if clean_job_id in self._escalated_jobs:
             return None
+        raw_messages = workflow_result.state.get("messages", [])
+        turns: list[AnyMessage] = [
+            msg for msg in raw_messages if isinstance(msg, (HumanMessage, AIMessage))
+        ]
+        if not turns:
+            turns = [HumanMessage(content=job.message)]
+
+        created_ticket_id = (
+            _extract_created_ticket_id_from_evidence(workflow_result)
+            if channel == "customer"
+            else None
+        )
+        if created_ticket_id is not None:
+            try:
+                esc = await self._escalation_service.handoff_transcript_to_ticket(
+                    job_id=clean_job_id,
+                    ticket_id=created_ticket_id,
+                    user_context=job.context,
+                    conversation_channel=channel,
+                    messages=turns,
+                )
+                self._escalated_jobs.add(clean_job_id)
+                if len(self._escalated_jobs) > 2048:
+                    self._escalated_jobs.clear()
+                return esc.ticket_id
+            except EscalationHandoffError as exc:
+                logger.warning(
+                    "Direct create_ticket transcript handoff failed (%s)",
+                    type(exc).__name__,
+                )
+                return created_ticket_id
+
         should_escalate, _reason = should_escalate_workflow(
             workflow_result,
             conversation_channel=channel,
@@ -590,13 +642,6 @@ class RedisChatJobProcessor:
         source_ticket_id = str(job.ticket_id) if job.ticket_id is not None else None
         if source_ticket_id is None:
             source_ticket_id = _extract_ticket_id_from_evidence(workflow_result)
-
-        raw_messages = workflow_result.state.get("messages", [])
-        turns: list[AnyMessage] = [
-            msg for msg in raw_messages if isinstance(msg, (HumanMessage, AIMessage))
-        ]
-        if not turns:
-            turns = [HumanMessage(content=job.message)]
 
         try:
             esc = await self._escalation_service.escalate_conversation(

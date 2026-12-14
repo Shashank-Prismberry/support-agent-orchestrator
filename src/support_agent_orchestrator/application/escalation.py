@@ -196,7 +196,38 @@ class EscalationHandoffService:
         if not ticket_id:
             raise EscalationHandoffError("Escalation create_ticket response omitted ticket_id.")
 
-        # 2. Copy only public customer/AI turns sequentially with deterministic idempotency keys
+        return await self.handoff_transcript_to_ticket(
+            job_id=clean_job,
+            ticket_id=ticket_id,
+            user_context=user_context,
+            conversation_channel=conversation_channel,
+            messages=messages,
+        )
+
+    async def handoff_transcript_to_ticket(
+        self,
+        *,
+        job_id: str,
+        ticket_id: str,
+        user_context: TrustedUserContext,
+        conversation_channel: ConversationChannel,
+        messages: Sequence[AnyMessage],
+    ) -> EscalationResult:
+        """Copy ordered public customer/AI turns onto an existing escalation ticket."""
+        if conversation_channel == "copilot":
+            raise EscalationIsolationError(
+                "Private copilot conversations must never be escalated or copied into "
+                "customer tickets."
+            )
+
+        clean_job = job_id.strip()
+        if not clean_job:
+            raise ValueError("A stable job_id is required for idempotent escalation handoff.")
+        clean_ticket = ticket_id.strip()
+        if not clean_ticket:
+            raise EscalationHandoffError("Ticket ID is required for transcript handoff.")
+
+        # Copy only public customer/AI turns sequentially with deterministic idempotency keys
         public_turns: list[tuple[str, str]] = []
         for msg in messages:
             if not isinstance(msg, (HumanMessage, AIMessage)):
@@ -218,7 +249,7 @@ class EscalationHandoffService:
                 msg_res = await self._mcp_client.call_tool(
                     "add_ticket_message",
                     {
-                        "ticket_id": ticket_id,
+                        "ticket_id": clean_ticket,
                         "body": body,
                         "sender_type": sender_type,
                     },
@@ -236,7 +267,7 @@ class EscalationHandoffService:
             copied += 1
 
         return EscalationResult(
-            ticket_id=ticket_id,
+            ticket_id=clean_ticket,
             copied_message_count=copied,
             partial_errors=tuple(partial_errors),
         )
