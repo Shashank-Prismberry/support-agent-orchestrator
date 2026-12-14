@@ -1,0 +1,70 @@
+# Runs orchestrator Alembic migrations, HTTP API (8002), and Redis Streams worker,
+# linked to support_ai-backend_default network (postgres, redis, backend, mcp-server).
+
+services:
+  orchestrator-migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: support_ai_orchestrator_migrate
+    env_file:
+      - .env
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    networks:
+      - support_ai_network
+
+  orchestrator-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: support_ai_orchestrator_api
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "8002:8002"
+    command:
+      - uvicorn
+      - support_agent_orchestrator.api.app:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8002"
+    depends_on:
+      orchestrator-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health/ready', timeout=3).read()"
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - support_ai_network
+
+  orchestrator-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: support_ai_orchestrator_worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["python", "-m", "support_agent_orchestrator.worker"]
+    depends_on:
+      orchestrator-migrate:
+        condition: service_completed_successfully
+      orchestrator-api:
+        condition: service_healthy
+    networks:
+      - support_ai_network
+
+networks:
+  support_ai_network:
+    external: true
+    name: support_ai-backend_default
