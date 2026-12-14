@@ -706,6 +706,14 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 for p in kb_result.results[:5]
             )
             prompt_content = f"{prompt_content}\n\n{format_knowledge_retrieval_context(kb_result)}"
+        elif request.specialist == "knowledge" and self._knowledge_service is None:
+            prompt_content = (
+                f"{prompt_content}\n\n"
+                "[KNOWLEDGE RETRIEVAL UNAVAILABLE: No knowledge-base passages were retrieved "
+                "because the knowledge base service is not configured. Do NOT fabricate "
+                "company-specific SLAs, uptime percentages, credit percentages, refund limits, "
+                "contractual terms, or internal policies.]"
+            )
 
         generation_request = GenerationRequest(
             system_instruction=system_instruction,

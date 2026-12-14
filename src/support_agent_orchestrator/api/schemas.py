@@ -79,3 +79,14 @@ class ExecutionStatusResponse(BaseModel):
     execution_id: UUID
     status: str
     response_text: str | None = None
+
+
+class InternalHitlDecisionResponse(BaseModel):
+    """Safe response returned to Backend for HMAC-authenticated HITL decision callbacks."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["resumed", "duplicate"]
+    decision_id: UUID
+    execution_id: UUID
+    decision: Literal["approved", "rejected"]

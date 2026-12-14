@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
@@ -12,14 +13,28 @@ from uuid import UUID, uuid4
 from fastapi import FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import ValidationError
 from sqlalchemy import text
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from support_agent_orchestrator.application.acceptance import RequestAcceptanceConflictError
+from support_agent_orchestrator.application.hitl_decisions import (
+    HitlCorrelationError,
+    HitlDecisionCoordinator,
+    HitlDecisionInProgressError,
+    HitlDecisionPayload,
+    HitlDecisionValidationError,
+)
 from support_agent_orchestrator.application.ingress import (
     AuthenticatedRequestService,
     AuthenticationRequiredError,
     IdentityResolutionError,
+)
+from support_agent_orchestrator.application.internal_auth import (
+    DEFAULT_ALLOWED_BACKEND_SERVICE_IDS,
+    InternalServiceAuthError,
+    InternalServiceUnavailableError,
+    InternalServiceVerifier,
 )
 from support_agent_orchestrator.application.session_orchestration import (
     DuplicateExecutionNotReplayableError,
@@ -28,6 +43,7 @@ from support_agent_orchestrator.application.session_orchestration import (
     SessionTurnResult,
     SessionTurnStatusResult,
 )
+from support_agent_orchestrator.application.worker import RedisChatJobProcessor
 from support_agent_orchestrator.config.settings import Settings
 from support_agent_orchestrator.graph.production import (
     build_production_request_service,
@@ -41,6 +57,10 @@ from support_agent_orchestrator.infrastructure.adapters.backend_client import (
     HttpIdentityResolver,
     HttpRefundApprovalClient,
     create_backend_http_client,
+)
+from support_agent_orchestrator.infrastructure.adapters.redis_streams import (
+    RedisStreamsAdapter,
+    create_redis_client,
 )
 from support_agent_orchestrator.infrastructure.database import (
     create_database_engine,
@@ -57,6 +77,7 @@ from .schemas import (
     ErrorEnvelope,
     ExecutionStatusResponse,
     HealthResponse,
+    InternalHitlDecisionResponse,
     PendingApprovalSummary,
     RefundDecisionRequest,
     SessionTurnRequest,
@@ -121,6 +142,8 @@ def create_app(
     readiness_check: ReadinessCheck | None = None,
     settings: Settings | None = None,
     setup_checkpointer: bool = True,
+    internal_verifier: InternalServiceVerifier | None = None,
+    hitl_coordinator: HitlDecisionCoordinator | None = None,
 ) -> FastAPI:
     """Construct the Orchestrator FastAPI app with explicit production or test dependencies."""
 
@@ -130,6 +153,8 @@ def create_app(
             app.state.request_service = request_service
             app.state.checkpointer = checkpointer
             app.state.readiness_check = readiness_check
+            app.state.internal_verifier = internal_verifier
+            app.state.hitl_coordinator = hitl_coordinator
             yield
             return
 
@@ -137,6 +162,12 @@ def create_app(
         engine = create_database_engine(resolved_settings)
         session_factory = create_session_factory(engine)
         http_client = create_backend_http_client(resolved_settings)
+        redis_client = (
+            create_redis_client(resolved_settings.redis_url.get_secret_value())
+            if resolved_settings.redis_url is not None
+            else None
+        )
+        redis_transport = RedisStreamsAdapter(redis_client) if redis_client is not None else None
 
         async def _db_ready() -> bool:
             try:
@@ -164,6 +195,37 @@ def create_app(
             app.state.request_service = svc
             app.state.checkpointer = ckpt
 
+            allowed_services = {
+                s.strip()
+                for s in resolved_settings.allowed_backend_service_ids.split(",")
+                if s.strip()
+            } or set(DEFAULT_ALLOWED_BACKEND_SERVICE_IDS)
+            secret = (
+                resolved_settings.internal_service_key.get_secret_value()
+                if resolved_settings.internal_service_key is not None
+                else None
+            )
+            app.state.internal_verifier = internal_verifier or InternalServiceVerifier(
+                internal_service_key=secret,
+                replay_transport=redis_transport,
+                allowed_service_ids=allowed_services,
+                max_skew_seconds=resolved_settings.internal_signature_max_skew_seconds,
+            )
+            if hitl_coordinator is not None:
+                app.state.hitl_coordinator = hitl_coordinator
+            elif redis_transport is not None and svc._session_orchestrator is not None:
+                job_proc = RedisChatJobProcessor(
+                    transport=redis_transport,
+                    session_orchestrator=svc._session_orchestrator,
+                )
+                app.state.hitl_coordinator = HitlDecisionCoordinator(
+                    transport=redis_transport,
+                    session_orchestrator=svc._session_orchestrator,
+                    job_processor=job_proc,
+                )
+            else:
+                app.state.hitl_coordinator = None
+
             async def _dependencies_ready() -> bool:
                 if getattr(app.state, "request_service", None) is None:
                     return False
@@ -182,6 +244,8 @@ def create_app(
             try:
                 yield
             finally:
+                if redis_client is not None and hasattr(redis_client, "aclose"):
+                    await redis_client.aclose()
                 await http_client.aclose()
                 await dispose_database_engine(engine)
 
@@ -255,6 +319,30 @@ def create_app(
     @app.exception_handler(RefundApprovalDecisionError)
     async def _decision_val_handler(_: Request, exc: RefundApprovalDecisionError) -> JSONResponse:
         return _error_response(422, "VALIDATION_ERROR", str(exc))
+
+    @app.exception_handler(InternalServiceAuthError)
+    async def _internal_auth_handler(_: Request, exc: InternalServiceAuthError) -> JSONResponse:
+        return _error_response(401, "UNAUTHORIZED", str(exc))
+
+    @app.exception_handler(InternalServiceUnavailableError)
+    async def _internal_unavail_handler(
+        _: Request, exc: InternalServiceUnavailableError
+    ) -> JSONResponse:
+        return _error_response(503, "SERVICE_UNAVAILABLE", str(exc))
+
+    @app.exception_handler(HitlDecisionValidationError)
+    async def _hitl_val_handler(_: Request, exc: HitlDecisionValidationError) -> JSONResponse:
+        return _error_response(422, "VALIDATION_ERROR", str(exc))
+
+    @app.exception_handler(HitlCorrelationError)
+    async def _hitl_corr_handler(_: Request, exc: HitlCorrelationError) -> JSONResponse:
+        return _error_response(409, "CONFLICT", str(exc))
+
+    @app.exception_handler(HitlDecisionInProgressError)
+    async def _hitl_in_progress_handler(
+        _: Request, exc: HitlDecisionInProgressError
+    ) -> JSONResponse:
+        return _error_response(409, "CONFLICT", str(exc))
 
     @app.exception_handler(RequestValidationError)
     async def _request_validation_handler(_: Request, exc: RequestValidationError) -> JSONResponse:
@@ -353,6 +441,64 @@ def create_app(
             execution_id=result.execution_id,
             status=result.status,
             response_text=result.response_text,
+        )
+
+    @app.post(
+        "/internal/hitl/decision",
+        response_model=InternalHitlDecisionResponse,
+        include_in_schema=False,
+    )
+    async def receive_internal_hitl_decision(
+        request: Request,
+        x_service_id: str | None = Header(default=None, alias="X-Service-Id"),
+        x_timestamp: str | None = Header(default=None, alias="X-Timestamp"),
+        x_service_signature: str | None = Header(default=None, alias="X-Service-Signature"),
+    ) -> InternalHitlDecisionResponse | JSONResponse:
+        raw_body = await request.body()
+        verifier: InternalServiceVerifier | None = getattr(
+            request.app.state, "internal_verifier", None
+        )
+        if verifier is None:
+            return _error_response(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Internal service authentication is not configured",
+            )
+        await verifier.verify_request(
+            service_id=x_service_id,
+            timestamp=x_timestamp,
+            signature=x_service_signature,
+            method=request.method,
+            path=request.url.path,
+            raw_body=raw_body,
+        )
+
+        try:
+            decoded = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlDecisionValidationError("Malformed HITL decision JSON body") from exc
+
+        try:
+            payload = HitlDecisionPayload.model_validate(decoded)
+        except ValidationError as exc:
+            raise HitlDecisionValidationError("Invalid HITL decision payload") from exc
+
+        coordinator: HitlDecisionCoordinator | None = getattr(
+            request.app.state, "hitl_coordinator", None
+        )
+        if coordinator is None:
+            return _error_response(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "HITL decision coordinator is not available",
+            )
+
+        outcome = await coordinator.process_decision(payload)
+        return InternalHitlDecisionResponse(
+            status=outcome.status,
+            decision_id=outcome.decision_id,
+            execution_id=outcome.execution_id,
+            decision=outcome.decision,
         )
 
     return app

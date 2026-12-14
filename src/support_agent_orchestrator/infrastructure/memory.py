@@ -26,7 +26,9 @@ from support_agent_orchestrator.ports.memory import (
     DEFAULT_SESSION_HISTORY_LIMIT,
     MAX_SESSION_HISTORY_LIMIT,
     DuplicateAssistantResponseError,
+    ExecutionInProgressError,
     ExecutionRecoveryResult,
+    ExecutionStateSnapshot,
     ExecutionTransitionError,
     SessionMemoryRepository,
     StaleLeaseError,
@@ -475,6 +477,124 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository):
                 user_id=row.user_id,
                 conversation_id=row.conversation_id,
             )
+
+    async def inspect_execution_for_decision(
+        self,
+        *,
+        execution_id: UUID,
+        org_id: UUID,
+        conversation_id: str,
+    ) -> ExecutionStateSnapshot | None:
+        """Inspect execution status, lease expiry, and completed response in org scope."""
+        stmt = (
+            select(
+                executions.c.org_id,
+                executions.c.user_id,
+                executions.c.conversation_id,
+                executions.c.status,
+                executions.c.lease_expires_at,
+                (executions.c.lease_expires_at < func.now()).label("is_expired"),
+            )
+            .where(
+                executions.c.execution_id == execution_id,
+                executions.c.org_id == org_id,
+                executions.c.conversation_id == conversation_id,
+            )
+            .limit(1)
+        )
+        async with self._session_factory() as session:
+            row = (await session.execute(stmt)).one_or_none()
+            if row is None:
+                return None
+            scope = TrustedRequestScope(
+                org_id=row.org_id,
+                user_id=row.user_id,
+                conversation_id=row.conversation_id,
+            )
+            lease_expired = row.lease_expires_at is None or bool(row.is_expired)
+            assistant_response: str | None = None
+            if row.status == "completed":
+                assistant_response = await session.scalar(
+                    select(session_messages.c.content)
+                    .where(
+                        session_messages.c.execution_id == execution_id,
+                        session_messages.c.org_id == scope.org_id,
+                        session_messages.c.user_id == scope.user_id,
+                        session_messages.c.conversation_id == scope.conversation_id,
+                        session_messages.c.role == "ai",
+                    )
+                    .limit(1)
+                )
+            return ExecutionStateSnapshot(
+                status=row.status,
+                scope=scope,
+                lease_expired=lease_expired,
+                assistant_response=assistant_response,
+            )
+
+    async def reclaim_expired_execution_for_approval(
+        self,
+        *,
+        execution_id: UUID,
+        scope: TrustedRequestScope,
+        lease_ttl_seconds: float = DEFAULT_EXECUTION_LEASE_SECONDS,
+    ) -> str:
+        """Atomically reclaim an expired 'running' execution for HITL resumption."""
+        if lease_ttl_seconds <= 0:
+            raise ValueError("lease_ttl_seconds must be positive")
+        new_owner = f"approval-recovery:{uuid4()}"
+        lease_expiry_expr = text("NOW() + make_interval(secs => :ttl)").bindparams(
+            ttl=float(lease_ttl_seconds)
+        )
+        async with self._session_factory() as session:
+            async with session.begin():
+                await _lock_conversation(session, scope)
+                updated = await session.execute(
+                    update(executions)
+                    .where(
+                        executions.c.execution_id == execution_id,
+                        executions.c.org_id == scope.org_id,
+                        executions.c.user_id == scope.user_id,
+                        executions.c.conversation_id == scope.conversation_id,
+                        executions.c.status == "running",
+                        executions.c.lease_expires_at < func.now(),
+                    )
+                    .values(
+                        lease_owner=new_owner,
+                        lease_expires_at=lease_expiry_expr,
+                        updated_at=func.now(),
+                    )
+                )
+                if (updated.rowcount or 0) != 1:
+                    row = (
+                        await session.execute(
+                            select(
+                                executions.c.status,
+                                executions.c.lease_expires_at,
+                                (executions.c.lease_expires_at < func.now()).label("is_expired"),
+                            )
+                            .where(
+                                executions.c.execution_id == execution_id,
+                                executions.c.org_id == scope.org_id,
+                                executions.c.user_id == scope.user_id,
+                                executions.c.conversation_id == scope.conversation_id,
+                            )
+                            .limit(1)
+                        )
+                    ).one_or_none()
+                    if (
+                        row is not None
+                        and row.status == "running"
+                        and row.lease_expires_at is not None
+                        and not bool(row.is_expired)
+                    ):
+                        raise ExecutionInProgressError(
+                            "Execution is currently being resumed by an active worker"
+                        )
+                    raise ExecutionTransitionError(
+                        "Execution is not eligible for abandoned HITL recovery"
+                    )
+        return new_owner
 
     async def _transition_status(
         self,

@@ -187,6 +187,41 @@ class RedisStreamsAdapter(RedisStreamTransport):
             pipe.publish(channel_key, serialized)
             await pipe.execute()
 
+    async def set_key_nx(self, key: str, value: str, *, ttl_seconds: int) -> bool:
+        acquired = await self._redis.set(key, value, nx=True, ex=ttl_seconds)
+        return bool(acquired)
+
+    async def renew_key_lock(self, key: str, owner_token: str, *, ttl_seconds: int) -> bool:
+        res = await self._redis.eval(  # type: ignore[misc]
+            LOCK_RENEW_LUA,
+            1,
+            key,
+            owner_token,
+            str(ttl_seconds),
+        )
+        return bool(int(res or 0) == 1)
+
+    async def get_key(self, key: str) -> str | None:
+        raw = await self._redis.get(key)
+        if raw is None:
+            return None
+        return _decode_str(raw)
+
+    async def set_key(self, key: str, value: str, *, ttl_seconds: int) -> None:
+        await self._redis.set(key, value, ex=ttl_seconds)
+
+    async def delete_key(self, key: str, *, expected_value: str | None = None) -> bool:
+        if expected_value is None:
+            deleted = await self._redis.delete(key)
+            return bool(int(deleted or 0) > 0)
+        res = await self._redis.eval(  # type: ignore[misc]
+            LOCK_RELEASE_LUA,
+            1,
+            key,
+            expected_value,
+        )
+        return bool(int(res or 0) == 1)
+
 
 def create_redis_client(redis_url: str) -> aioredis.Redis:
     """Create a pooled async Redis client without exposing credentials in logs."""

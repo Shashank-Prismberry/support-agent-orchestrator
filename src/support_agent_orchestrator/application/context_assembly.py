@@ -140,7 +140,7 @@ class ContextAssemblyService:
        the oldest recent ``message_order``.
     3. Prioritize recent messages first, then add deduplicated older matches that fit
        within ``max_selected_messages`` (default 9) and ``max_character_budget``
-       (default 8,000 chars) without truncating message content.
+       (default 8,000 chars) without truncating message content.c
     4. Sort the final selection chronologically by ``message_order`` and map to
        ``HumanMessage`` / ``AIMessage``.
     """

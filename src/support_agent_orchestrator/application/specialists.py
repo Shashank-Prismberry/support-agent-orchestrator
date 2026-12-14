@@ -173,10 +173,19 @@ class SpecialistNode:
         )
         raw_channel = state.get("conversation_channel", "customer")
         channel: ConversationChannel = "copilot" if raw_channel == "copilot" else "customer"
+        system_instruction = build_specialist_instruction(self.agent_name, context, channel=channel)
+        if self.agent_name == "knowledge" and self._knowledge_service is None:
+            system_instruction = (
+                f"{system_instruction}\n\n"
+                "[KNOWLEDGE RETRIEVAL UNAVAILABLE: No knowledge-base passages were retrieved "
+                "because the knowledge base service is not configured. Do NOT fabricate "
+                "company-specific SLAs, uptime percentages, credit percentages, refund limits, "
+                "contractual terms, or internal policies. State clearly that the knowledge base "
+                "is currently unavailable to verify company policies and offer human escalation "
+                "or clarification.]"
+            )
         request = GenerationRequest(
-            system_instruction=build_specialist_instruction(
-                self.agent_name, context, channel=channel
-            ),
+            system_instruction=system_instruction,
             messages=messages,
             presentation_context=presentation_context,
         )

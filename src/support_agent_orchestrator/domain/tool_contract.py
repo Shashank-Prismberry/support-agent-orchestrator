@@ -214,7 +214,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "enum": ["open", "in_progress", "resolved", "closed"],
                         "description": "New status ('open', 'in_progress', 'resolved', 'closed').",
                     },
-                    "reason": {
+                    "resolution": {
                         "anyOf": [{"type": "string"}, {"type": "null"}],
                         "default": None,
                         "description": "Optional resolution/transition explanation.",

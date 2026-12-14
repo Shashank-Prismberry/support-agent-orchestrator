@@ -108,7 +108,7 @@ Code authorization checks **permissions, never role names**:
 - `ticket.write:own` / `ticket.write:org`
 - `ticket.status:update`
 - `ticket.note:read` / `ticket.note:write`
-- `refund.issue`
+- `refund.issue` / `refund.approve` (separated: `Support_Agent` has `refund.issue` only; `Org_Admin` `*` has `refund.approve`)
 - `kb.read:public` / `kb.read:internal_staff` / `kb.read:admin_only`
 - `role.manage`
 - `*` (Full administrative wildcard)
@@ -162,11 +162,12 @@ Implemented in `migrations/versions/b71e33cfa5d2_enable_rls_tenant_policies.py`:
 
 ### B. Gateway Endpoints (`agentic-backend`)
 1. **`POST /api/v1/chat`** (Requires `Authorization: Bearer <token>`):
-   - Validates JWT, verifies optional `ticket_id` belongs to caller (`org_id` + `customer_id` for customers), stores ownership metadata `chat:job:{job_id}` (`{org_id, user_id, thread_id}`, TTL `3600s`), pushes job to `stream:chat_jobs` via `XADD`, and returns `202 Accepted`:
+   - Validates JWT, checks `mode` authorization (`"customer"` allowed for all; `"copilot"` restricted to staff with `ticket.read:org` / `ticket.write:org` / `*`, `403` for customers), verifies optional `ticket_id` belongs to caller (`org_id` + `customer_id` for customers), stores ownership metadata `chat:job:{job_id}` (`{org_id, user_id, thread_id, mode}`, TTL `3600s`), pushes job to `stream:chat_jobs` via `XADD`, and returns `202 Accepted`:
      ```json
      {
        "job_id": "uuid",
        "thread_id": "uuid",
+       "mode": "customer",
        "stream_url": "/api/v1/chat/{job_id}/stream"
      }
      ```
@@ -186,6 +187,7 @@ Implemented in `migrations/versions/b71e33cfa5d2_enable_rls_tenant_policies.py`:
     "job_id": "uuid",
     "thread_id": "uuid",
     "ticket_id": "uuid-or-null",
+    "mode": "customer | copilot",
     "message": "Where is my refund for invoice #104?",
     "context": {
       "user_id": "uuid",
@@ -193,7 +195,8 @@ Implemented in `migrations/versions/b71e33cfa5d2_enable_rls_tenant_policies.py`:
       "customer_id": "uuid-or-null",
       "role": "End_Customer",
       "permissions": ["ticket.read:own", "ticket.write:own", "kb.read:public"],
-      "authorized_kb_tiers": ["public"]
+      "authorized_kb_tiers": ["public"],
+      "mode": "customer | copilot"
     },
     "created_at": "ISO-8601 string"
   }
@@ -287,15 +290,21 @@ For every event emitted during a job, `cp-agent_orchestrator` assigns a monotoni
 - **Inputs:** `ticket_id: UUID`, `body: str`, `sender_type: str` (`'customer' | 'support_agent' | 'ai_agent' | 'system'`)
 - **Rules:** `End_Customer` may post only `'customer'` on own tickets; Staff/Orchestrator posts `'ai_agent'` (`sender_id = null`), `'support_agent'` (`sender_id = context.user_id`), or `'system'`.
 
-### 8. `issue_refund` & Optimized HITL Workflow (Backend-Only Financial Authority)
-Financial mutations NEVER bypass `app/services/billing_service.py`:
-- **HITL Refund (`> $100.00`) — Direct Admin Execution (Zero Extra Hop):**
-  1. Orchestrator/MCP detects `amount > 100.00` (or internal policy requires human sign-off), pauses/interrupts in `orchestrator_db`, and emits `hitl_required` (`invoice_id`, `amount`, `reason`, `idempotency_key`, `thread_id`) on `chat:events:{job_id}`.
-  2. Alice (`Org_Admin`) clicks **Approve & Execute** in the Admin Dashboard using her **own live browser JWT** (never routed back through Redis/MCP):
-     - `POST /api/v1/invoices/{invoice_id}/approve-refund` -> verifies live `refund.issue`, mints 15-min single-use HMAC token `{expires_at}.{alice_user_id}.{HMAC_SHA256(...)}`.
-     - `POST /api/v1/invoices/{invoice_id}/refund` -> verifies live `refund.issue`, Redis/DB idempotency, `SELECT ... FOR UPDATE` row lock, HMAC token validity/single-use, updates `refunded_amount`/`status`, writes `AuditLog`, and returns `200 OK`.
-  3. Optionally, `agentic-backend` appends a `'system'` confirmation message to `ticket_messages` (if linked to a ticket).
-- **Autonomous Refund (`<= $100.00`, Phase 5):** If enabled for MCP without human UI click, MCP calls `POST /api/v1/internal/invoices/{invoice_id}/refund` authenticated via shared `X-Internal-Service-Key` + `actor_id` + `org_id` (NEVER a user JWT), where `agentic-backend` re-verifies **live** `users.is_active` and `refund.issue` permission and strictly rejects `> $100.00` with `400 REQUIRES_APPROVAL`.
+### 8. `issue_refund` & Complete HITL Decision Workflow (Backend-Only Financial Authority)
+Financial mutations NEVER bypass `app/services/billing_service.py`, and all financial routes bypass Redis user-cache (`require_permission_live` against PostgreSQL):
+- **Permission Separation & Separation of Duties:**
+  - `refund.approve` (`Org_Admin` `*`) is required for `/approve-refund` and `/reject-refund`. `Support_Agent` (`Bob`) has `refund.issue` only and receives `403 FORBIDDEN` on approval/rejection routes.
+  - Non-wildcard actors cannot approve and execute their own refund, and `requested_by == approver_id` is always rejected (`403 FORBIDDEN`).
+- **HITL Refund (`> $100.00`) — Single-Use Approval/Rejection & Orchestrator Resume:**
+  1. Orchestrator/MCP detects `amount > 100.00`, pauses in `orchestrator_db`, and emits `hitl_required` (`invoice_id`, `amount`, `reason`, `idempotency_key`, `thread_id`, `execution_id`, `mode`) on `chat:events:{job_id}`.
+  2. Alice (`Org_Admin`) approves (`POST /api/v1/invoices/{invoice_id}/approve-refund`) or rejects (`POST /api/v1/invoices/{invoice_id}/reject-refund`) using her live JWT. Backend commits the `AuditLog` (`refund.approve` / `refund.reject`) and single-use execution lock (`hitl:decision:{org_id}:{execution_id|job_id}`) FIRST (`409 CONFLICT` on duplicate decision), then dispatches the decision payload (`decision_id`, `decision`, `job_id`, `execution_id`, `thread_id`, `mode`, `approval_token`) to Redis Stream `stream:hitl_decisions` (and HMAC-signed `POST {ORCHESTRATOR_INTERNAL_URL}/internal/hitl/decision` if configured).
+  3. Refund execution runs either via `POST /api/v1/invoices/{invoice_id}/refund` (Admin/Staff live JWT) or `POST /api/v1/internal/invoices/{invoice_id}/refund` (`actor_id` + `org_id` verified live in PostgreSQL).
+- **Internal Service-to-Service HMAC-SHA256 Signing (Zero Raw Secrets on the Wire):**
+  - Both `/api/v1/internal/*` (inbound from `mcp-service` / `agent-orchestrator`) and `/internal/hitl/decision` (outbound from `agentic-backend`) authenticate with 3 headers:
+    - `X-Service-Id`: `"mcp-service"` | `"agent-orchestrator"` | `"agentic-backend"`
+    - `X-Timestamp`: Unix epoch seconds (`abs(now - ts) <= 60s`)
+    - `X-Service-Signature`: `HMAC_SHA256(INTERNAL_SERVICE_KEY, f"{service_id}:{timestamp}:{method}:{path}:{sha256(raw_body)}")` (single-use within 120s via Redis replay guard).
+  - Reverse proxies / Next.js edge MUST block `/api/v1/internal/*` from external public traffic.
 
 ---
 

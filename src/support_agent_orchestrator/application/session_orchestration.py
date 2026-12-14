@@ -34,9 +34,16 @@ from support_agent_orchestrator.domain.planning import WorkflowResult
 from support_agent_orchestrator.ports.approval import RefundApprovalClient
 from support_agent_orchestrator.ports.memory import (
     DEFAULT_EXECUTION_LEASE_SECONDS,
+    ExecutionInProgressError,
     ExecutionRecoveryResult,
     ExecutionTransitionError,
     SessionMemoryRepository,
+)
+
+_TRANSIENT_RESUME_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    ConnectionError,
+    TimeoutError,
+    OSError,
 )
 
 SessionTurnOutcome = Literal[
@@ -58,6 +65,17 @@ class SessionOrchestrationError(RuntimeError):
 
 class DuplicateExecutionNotReplayableError(SessionOrchestrationError):
     """Raised when a duplicate request targets a failed or cancelled execution."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        execution_id: UUID | None = None,
+        execution_status: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.execution_id = execution_id
+        self.execution_status = execution_status
 
 
 class MissingAssistantResponseError(SessionOrchestrationError):
@@ -188,7 +206,9 @@ class SessionOrchestrationService:
                     execution_id=acceptance.execution_id,
                 )
             raise DuplicateExecutionNotReplayableError(
-                f"Duplicate request cannot replay execution in status '{exec_status}'"
+                f"Duplicate request cannot replay execution in status '{exec_status}'",
+                execution_id=acceptance.execution_id,
+                execution_status=exec_status,
             )
 
         execution_id = acceptance.execution_id
@@ -384,18 +404,63 @@ class SessionOrchestrationService:
             org_id=user_context.org_id,
             conversation_id=scoped_conversation_id,
         )
+        claim_owner: str | None = None
         if owner_scope is None:
-            raise ExecutionTransitionError(
-                "Execution is not waiting for approval in the trusted organization scope"
+            inspector = getattr(self._memory, "inspect_execution_for_decision", None)
+            snapshot = (
+                await inspector(
+                    execution_id=execution_id,
+                    org_id=user_context.org_id,
+                    conversation_id=scoped_conversation_id,
+                )
+                if callable(inspector)
+                else None
             )
+            if snapshot is None:
+                raise ExecutionTransitionError(
+                    "Execution is not waiting for approval in the trusted organization scope"
+                )
+            if snapshot.status == "completed":
+                if (
+                    isinstance(snapshot.assistant_response, str)
+                    and snapshot.assistant_response.strip()
+                ):
+                    return SessionTurnResult(
+                        outcome="replayed",
+                        execution_id=execution_id,
+                        response_text=snapshot.assistant_response,
+                    )
+                raise ExecutionTransitionError(
+                    "Completed execution has no persisted assistant response"
+                )
+            if snapshot.status == "running":
+                if not snapshot.lease_expired:
+                    raise ExecutionInProgressError(
+                        "Execution is currently being resumed by an active worker"
+                    )
+                reclaimer = getattr(self._memory, "reclaim_expired_execution_for_approval", None)
+                if not callable(reclaimer):
+                    raise ExecutionTransitionError(
+                        "Abandoned running execution cannot be reclaimed"
+                    )
+                owner_scope = snapshot.scope
+                claim_owner = await reclaimer(
+                    execution_id=execution_id,
+                    scope=owner_scope,
+                )
+            else:
+                raise ExecutionTransitionError(
+                    "Execution is not waiting for approval in the trusted organization scope"
+                )
 
         _, resolved_channel = resolve_scoped_conversation_channel(
             owner_scope.conversation_id, expected_channel
         )
-        claim_owner = await self._memory.claim_waiting_for_approval(
-            execution_id=execution_id,
-            scope=owner_scope,
-        )
+        if claim_owner is None:
+            claim_owner = await self._memory.claim_waiting_for_approval(
+                execution_id=execution_id,
+                scope=owner_scope,
+            )
         thread_id = derive_thread_id(owner_scope, channel=resolved_channel)
 
         resolved_token: str | None = None
@@ -471,6 +536,18 @@ class SessionOrchestrationService:
                 scope=owner_scope,
                 lease_owner=claim_owner,
             )
+            raise
+        except _TRANSIENT_RESUME_EXCEPTIONS:
+            # Transient failure: revert to waiting_for_approval when still claimed so retry
+            # can safely resume without creating a duplicate execution or DLQ conflict.
+            try:
+                await self._memory.mark_waiting_for_approval(
+                    execution_id=execution_id,
+                    scope=owner_scope,
+                    lease_owner=claim_owner,
+                )
+            except Exception:
+                pass
             raise
         except Exception:
             await self._memory.mark_failed(

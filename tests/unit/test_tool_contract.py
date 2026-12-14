@@ -47,7 +47,7 @@ CONTRACT_ARGUMENTS: dict[str, set[str]] = {
 EXTENSION_ARGUMENTS: dict[str, set[str]] = {
     "search_tickets": {"priority", "category", "offset"},
     "create_ticket": {"subject", "channel", "product_name", "invoice_id"},
-    "update_ticket_status": {"reason"},
+    "update_ticket_status": {"resolution"},
 }
 FORBIDDEN_MODEL_VISIBLE_FIELDS = frozenset(
     {

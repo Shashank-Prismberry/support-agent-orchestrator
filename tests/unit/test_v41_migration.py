@@ -124,6 +124,7 @@ class _FakeRedisTransport(RedisStreamTransport):
         self.read_entries: list[tuple[str, dict[str, Any]]] = []
         self.fail_renew_once = False
         self.fail_emit = False
+        self.kv: dict[str, str] = {}
 
     async def ensure_consumer_group(self, stream_key: str, group_name: str) -> None:
         self.groups_created.append((stream_key, group_name))
@@ -203,6 +204,29 @@ class _FakeRedisTransport(RedisStreamTransport):
         self.published.append((f"chat:events:{job_id}", payload))
         if event.is_terminal:
             self.results[job_id] = payload
+
+    async def set_key_nx(self, key: str, value: str, *, ttl_seconds: int) -> bool:
+        if key in self.kv:
+            return False
+        self.kv[key] = value
+        return True
+
+    async def renew_key_lock(self, key: str, owner_token: str, *, ttl_seconds: int) -> bool:
+        return self.kv.get(key) == owner_token
+
+    async def get_key(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    async def set_key(self, key: str, value: str, *, ttl_seconds: int) -> None:
+        self.kv[key] = value
+
+    async def delete_key(self, key: str, *, expected_value: str | None = None) -> bool:
+        if key not in self.kv:
+            return False
+        if expected_value is not None and self.kv[key] != expected_value:
+            return False
+        del self.kv[key]
+        return True
 
 
 # ---------------------------------------------------------------------------

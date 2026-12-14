@@ -537,7 +537,7 @@ async def test_live_mcp_schema_parity():
             "invoice_id",
             "idempotency_key",
         },
-        "update_ticket_status": {"ticket_id", "status", "reason", "idempotency_key"},
+        "update_ticket_status": {"ticket_id", "status", "resolution", "idempotency_key"},
         "get_internal_notes": {"ticket_id", "limit", "offset"},
         "add_internal_note": {"ticket_id", "note", "idempotency_key"},
         "add_ticket_message": {"ticket_id", "body", "sender_type", "idempotency_key"},

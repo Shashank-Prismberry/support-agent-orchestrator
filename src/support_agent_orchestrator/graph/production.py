@@ -16,6 +16,7 @@ from support_agent_orchestrator.application.account_memory import AccountMemoryS
 from support_agent_orchestrator.application.aggregation import AggregationService
 from support_agent_orchestrator.application.context_assembly import ContextAssemblyService
 from support_agent_orchestrator.application.escalation import EscalationHandoffService
+from support_agent_orchestrator.application.hitl_decisions import HitlDecisionCoordinator
 from support_agent_orchestrator.application.ingress import AuthenticatedRequestService
 from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
 from support_agent_orchestrator.application.planning import PlanningService
@@ -23,7 +24,12 @@ from support_agent_orchestrator.application.scheduler import DagScheduler
 from support_agent_orchestrator.application.session_orchestration import SessionOrchestrationService
 from support_agent_orchestrator.application.specialist_executor import SpecialistTaskDispatcher
 from support_agent_orchestrator.application.specialists import build_specialist_nodes
-from support_agent_orchestrator.application.worker import RedisChatJobProcessor, RedisChatWorker
+from support_agent_orchestrator.application.worker import (
+    HitlDecisionStreamProcessor,
+    RedisChatJobProcessor,
+    RedisChatWorker,
+    build_process_consumer_id,
+)
 from support_agent_orchestrator.config.settings import Settings
 from support_agent_orchestrator.graph.workflow import OrchestrationGraph, build_orchestration_graph
 from support_agent_orchestrator.infrastructure.acceptance import PostgresAtomicRequestAcceptor
@@ -360,6 +366,12 @@ async def production_worker_lifespan(
                     approval_client=resolved_approval_client,
                 )
                 escalation_service = EscalationHandoffService(connected_mcp)
+                chat_consumer_id = build_process_consumer_id(
+                    resolved_settings.redis_worker_id, role="chat"
+                )
+                hitl_consumer_id = build_process_consumer_id(
+                    resolved_settings.redis_worker_id, role="hitl"
+                )
                 processor = RedisChatJobProcessor(
                     transport=redis_transport,
                     graph=graph,
@@ -368,15 +380,31 @@ async def production_worker_lifespan(
                     stream_key=resolved_settings.redis_stream_key,
                     dlq_stream_key=resolved_settings.redis_dlq_stream_key,
                     consumer_group=resolved_settings.redis_consumer_group,
-                    worker_id=resolved_settings.redis_worker_id,
+                    worker_id=chat_consumer_id,
                     max_delivery_attempts=resolved_settings.redis_max_delivery_attempts,
                     lock_ttl_seconds=resolved_settings.redis_job_lock_ttl_seconds,
                     lock_renew_interval_seconds=resolved_settings.redis_lock_renew_interval_seconds,
                     event_ttl_seconds=resolved_settings.redis_event_ttl_seconds,
                 )
+                hitl_coordinator = HitlDecisionCoordinator(
+                    transport=redis_transport,
+                    session_orchestrator=session_orchestrator,
+                    job_processor=processor,
+                    worker_id=hitl_consumer_id,
+                )
+                hitl_processor = HitlDecisionStreamProcessor(
+                    transport=redis_transport,
+                    coordinator=hitl_coordinator,
+                    stream_key=resolved_settings.hitl_decisions_stream_key,
+                    dlq_stream_key=resolved_settings.hitl_decisions_dlq_stream_key,
+                    consumer_group=resolved_settings.hitl_decisions_consumer_group,
+                    worker_id=hitl_consumer_id,
+                    max_delivery_attempts=resolved_settings.redis_max_delivery_attempts,
+                )
                 yield RedisChatWorker(
                     transport=redis_transport,
                     processor=processor,
+                    hitl_processor=hitl_processor,
                     stream_key=resolved_settings.redis_stream_key,
                     consumer_group=resolved_settings.redis_consumer_group,
                     read_count=resolved_settings.redis_read_count,

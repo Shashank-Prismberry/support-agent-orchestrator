@@ -34,12 +34,26 @@ class ExecutionRecoveryResult:
     thread_id: str | None = None
 
 
+@dataclass(frozen=True)
+class ExecutionStateSnapshot:
+    """Safe persisted execution projection for HITL decision recovery and correlation."""
+
+    status: str
+    scope: TrustedRequestScope
+    lease_expired: bool
+    assistant_response: str | None = None
+
+
 class SessionMemoryError(RuntimeError):
     """Base error for session memory persistence and transition failures."""
 
 
 class ExecutionTransitionError(SessionMemoryError):
     """Raised when an execution state transition fails or targets a missing/terminal row."""
+
+
+class ExecutionInProgressError(SessionMemoryError):
+    """Raised when an execution is currently owned by an active worker with an unexpired lease."""
 
 
 class StaleLeaseError(ExecutionTransitionError):
@@ -119,6 +133,22 @@ class SessionMemoryRepository(Protocol):
         org_id: UUID,
         conversation_id: str,
     ) -> TrustedRequestScope | None: ...
+
+    async def inspect_execution_for_decision(
+        self,
+        *,
+        execution_id: UUID,
+        org_id: UUID,
+        conversation_id: str,
+    ) -> ExecutionStateSnapshot | None: ...
+
+    async def reclaim_expired_execution_for_approval(
+        self,
+        *,
+        execution_id: UUID,
+        scope: TrustedRequestScope,
+        lease_ttl_seconds: float = DEFAULT_EXECUTION_LEASE_SECONDS,
+    ) -> str: ...
 
     async def renew_lease(
         self,

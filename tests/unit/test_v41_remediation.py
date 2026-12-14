@@ -184,6 +184,7 @@ class _InMemoryRedisTransport(RedisStreamTransport):
         self.acked: list[str] = []
         self.dlq_entries: list[dict[str, str]] = []
         self.delivery_counts: dict[str, int] = {}
+        self.kv: dict[str, str] = {}
 
     async def ensure_consumer_group(self, stream_key: str, group_name: str) -> None:
         return None
@@ -249,6 +250,29 @@ class _InMemoryRedisTransport(RedisStreamTransport):
         self.histories.setdefault(job_id, []).append(serialized)
         if event.is_terminal:
             self.results[job_id] = serialized
+
+    async def set_key_nx(self, key: str, value: str, *, ttl_seconds: int) -> bool:
+        if key in self.kv:
+            return False
+        self.kv[key] = value
+        return True
+
+    async def renew_key_lock(self, key: str, owner_token: str, *, ttl_seconds: int) -> bool:
+        return self.kv.get(key) == owner_token
+
+    async def get_key(self, key: str) -> str | None:
+        return self.kv.get(key)
+
+    async def set_key(self, key: str, value: str, *, ttl_seconds: int) -> None:
+        self.kv[key] = value
+
+    async def delete_key(self, key: str, *, expected_value: str | None = None) -> bool:
+        if key not in self.kv:
+            return False
+        if expected_value is not None and self.kv[key] != expected_value:
+            return False
+        del self.kv[key]
+        return True
 
 
 def _make_job_fields(

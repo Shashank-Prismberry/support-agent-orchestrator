@@ -518,7 +518,7 @@ class MockMCPClient:
                 "ticket_id": str_id,
                 "previous_status": "open",
                 "new_status": status,
-                "reason": args.get("reason") or "Status updated by specialist workflow.",
+                "resolution": args.get("resolution") or "Status updated by specialist workflow.",
                 "updated_at": "2026-11-30T16:05:00Z",
             }
         )

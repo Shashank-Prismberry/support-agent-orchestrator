@@ -14,18 +14,36 @@ from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 
+from support_agent_orchestrator.application.acceptance import RequestAcceptanceConflictError
 from support_agent_orchestrator.application.escalation import (
     EscalationHandoffError,
     EscalationHandoffService,
     should_escalate_workflow,
 )
+from support_agent_orchestrator.application.hitl_decisions import (
+    DEFAULT_HITL_DECISION_TTL_SECONDS,
+    HITL_JOB_CTX_PREFIX,
+    HitlCorrelationError,
+    HitlDecisionCoordinator,
+    HitlDecisionInProgressError,
+    HitlDecisionValidationError,
+    build_hitl_job_context_record,
+    parse_hitl_decision_stream_fields,
+)
 from support_agent_orchestrator.application.ingress import (
     RequestGraphInvoker,
     SessionTurnOrchestrator,
 )
-from support_agent_orchestrator.application.session_orchestration import SessionTurnResult
+from support_agent_orchestrator.application.session_orchestration import (
+    DuplicateExecutionNotReplayableError,
+    MissingAssistantResponseError,
+    SessionTurnResult,
+)
 from support_agent_orchestrator.application.specialist_executor import execution_idempotency_scope
-from support_agent_orchestrator.application.specialists import format_safe_error_message
+from support_agent_orchestrator.application.specialists import (
+    SpecialistExecutionError,
+    format_safe_error_message,
+)
 from support_agent_orchestrator.domain.context import ConversationChannel, TrustedUserContext
 from support_agent_orchestrator.domain.input import create_internal_graph_input
 from support_agent_orchestrator.domain.planning import WorkflowResult
@@ -41,9 +59,20 @@ from support_agent_orchestrator.ports.redis import RedisStreamTransport
 logger = logging.getLogger(__name__)
 
 
+def build_process_consumer_id(base_id: str | None = None, *, role: str = "chat") -> str:
+    """Build a process-unique, per-role Redis consumer identifier stable within one process."""
+    clean_base = (
+        base_id.strip()
+        if isinstance(base_id, str) and base_id.strip()
+        else f"orchestrator-{socket.gethostname()}"
+    )
+    clean_role = role.strip() or "worker"
+    return f"{clean_base}-{clean_role}-{os.getpid()}-{uuid4().hex[:8]}"
+
+
 def default_worker_id() -> str:
     """Return a unique worker identifier for lease ownership."""
-    return f"orchestrator-{socket.gethostname()}-{os.getpid()}-{uuid4().hex[:8]}"
+    return build_process_consumer_id(role="chat")
 
 
 def _extract_raw_job_id(fields: Mapping[Any, Any]) -> str | None:
@@ -175,7 +204,7 @@ class RedisChatJobProcessor:
         self._stream_key = stream_key
         self._dlq_stream_key = dlq_stream_key
         self._consumer_group = consumer_group
-        self._worker_id = worker_id or default_worker_id()
+        self._worker_id = worker_id or build_process_consumer_id(role="hitl")
         self._max_delivery_attempts = max_delivery_attempts
         self._lock_ttl_seconds = lock_ttl_seconds
         self._lock_renew_interval_seconds = lock_renew_interval_seconds
@@ -222,13 +251,14 @@ class RedisChatJobProcessor:
             entry_id,
         )
         if delivery_count > self._max_delivery_attempts:
-            seq = await self._transport.get_history_length(job_id) + 1
-            await self._emit_event(
-                job_id,
-                seq,
-                "error",
-                {"code": "INTERNAL_ERROR", "message": "Max retries exceeded; moved to DLQ."},
-            )
+            if not await self._transport.has_terminal_result(job_id):
+                seq = await self._transport.get_history_length(job_id) + 1
+                await self._emit_event(
+                    job_id,
+                    seq,
+                    "error",
+                    {"code": "INTERNAL_ERROR", "message": "Max retries exceeded; moved to DLQ."},
+                )
             await self._transport.add_to_dlq(
                 self._dlq_stream_key,
                 {
@@ -307,37 +337,78 @@ class RedisChatJobProcessor:
             await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
             return "forbidden"
 
+        async def emit_terminal_error_and_ack(code: str, message: str) -> str:
+            if not await self._transport.has_terminal_result(job_id):
+                await emit("error", {"code": code, "message": message})
+            await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
+            return "failed"
+
         if seq == 0:
             await emit("status", {"step": "processing"})
 
         turn_result: SessionTurnResult | None = None
         workflow_result: WorkflowResult | None = None
 
-        if self._session_orchestrator is not None:
-            raw_turn = await self._session_orchestrator.handle_turn(
-                user_context=job.context,
-                auth_token=None,
-                conversation_id=str(job.thread_id),
-                request_id=f"job-{job_id}",
-                message_text=job.message,
-                conversation_channel=channel,
-                ticket_id=str(job.ticket_id) if job.ticket_id is not None else None,
-                job_id=job_id,
+        try:
+            if self._session_orchestrator is not None:
+                raw_turn = await self._session_orchestrator.handle_turn(
+                    user_context=job.context,
+                    auth_token=None,
+                    conversation_id=str(job.thread_id),
+                    request_id=f"job-{job_id}",
+                    message_text=job.message,
+                    conversation_channel=channel,
+                    ticket_id=str(job.ticket_id) if job.ticket_id is not None else None,
+                    job_id=job_id,
+                )
+                assert isinstance(raw_turn, SessionTurnResult)
+                turn_result = raw_turn
+                workflow_result = turn_result.workflow_result
+            else:
+                assert self._graph is not None
+                graph_input = create_internal_graph_input(
+                    user_context=job.context,
+                    messages=[HumanMessage(content=job.message)],
+                    thread_id=str(job.thread_id),
+                    conversation_channel=channel,
+                    ticket_id=str(job.ticket_id) if job.ticket_id is not None else None,
+                )
+                with execution_idempotency_scope(job_id):
+                    workflow_result = await self._graph.ainvoke(graph_input)
+        except DuplicateExecutionNotReplayableError as exc:
+            if exc.execution_status in {"failed", "cancelled"}:
+                logger.warning(
+                    "Redelivered chat job (%s) targets terminal execution (%s); "
+                    "completing terminal error recovery",
+                    job_id,
+                    exc.execution_status,
+                )
+                return await emit_terminal_error_and_ack(
+                    "INTERNAL_ERROR",
+                    format_safe_error_message("INTERNAL_ERROR"),
+                )
+            raise
+        except RequestAcceptanceConflictError:
+            logger.warning("Chat job (%s) failed with permanent acceptance conflict", job_id)
+            return await emit_terminal_error_and_ack(
+                "CONFLICT",
+                format_safe_error_message("CONFLICT"),
             )
-            assert isinstance(raw_turn, SessionTurnResult)
-            turn_result = raw_turn
-            workflow_result = turn_result.workflow_result
-        else:
-            assert self._graph is not None
-            graph_input = create_internal_graph_input(
-                user_context=job.context,
-                messages=[HumanMessage(content=job.message)],
-                thread_id=str(job.thread_id),
-                conversation_channel=channel,
-                ticket_id=str(job.ticket_id) if job.ticket_id is not None else None,
+        except (
+            SpecialistExecutionError,
+            MissingAssistantResponseError,
+            ValueError,
+            TypeError,
+        ) as exc:
+            logger.warning(
+                "Chat job (%s) failed permanently (%s); emitting terminal error",
+                job_id,
+                type(exc).__name__,
             )
-            with execution_idempotency_scope(job_id):
-                workflow_result = await self._graph.ainvoke(graph_input)
+            return await emit_terminal_error_and_ack(
+                "INTERNAL_ERROR",
+                format_safe_error_message("INTERNAL_ERROR"),
+            )
 
         if turn_result is not None and turn_result.outcome == "in_progress":
             return "in_progress"
@@ -357,10 +428,24 @@ class RedisChatJobProcessor:
                 "reason": str(payload.get("reason", "")),
                 "idempotency_key": str(payload.get("idempotency_key", "")),
                 "thread_id": str(job.thread_id),
+                "mode": channel,
                 "message": "Refund exceeds $100.00 and requires Org_Admin approval.",
             }
             if turn_result is not None and turn_result.execution_id is not None:
                 hitl_data["execution_id"] = str(turn_result.execution_id)
+                await self._transport.set_key(
+                    f"{HITL_JOB_CTX_PREFIX}{job_id}",
+                    build_hitl_job_context_record(
+                        job_id=job_id,
+                        execution_id=str(turn_result.execution_id),
+                        thread_id=str(job.thread_id),
+                        org_id=str(job.context.org_id),
+                        mode=channel,
+                        invoice_id=hitl_data["invoice_id"],
+                        amount=hitl_data["amount"],
+                    ),
+                    ttl_seconds=DEFAULT_HITL_DECISION_TTL_SECONDS,
+                )
             await emit("hitl_required", hitl_data)
             await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
             return "waiting_for_approval"
@@ -419,6 +504,11 @@ class RedisChatJobProcessor:
         if not acquired:
             raise RuntimeError("HITL job is currently locked by another worker")
 
+        lease_lost = asyncio.Event()
+        current_task = asyncio.current_task()
+        heartbeat_task = asyncio.create_task(
+            self._heartbeat_loop(clean_job_id, lease_lost, current_task)
+        )
         try:
             turn_result = await self._session_orchestrator.submit_refund_decision(
                 user_context=approver_context,
@@ -429,6 +519,9 @@ class RedisChatJobProcessor:
                 approval_token=approval_token,
                 conversation_channel=conversation_channel,
             )
+            if await self._transport.has_terminal_result(clean_job_id):
+                return turn_result
+
             seq = await self._transport.get_history_length(clean_job_id)
 
             async def emit(event_type: RedisEventType, data: dict[str, Any]) -> None:
@@ -437,7 +530,7 @@ class RedisChatJobProcessor:
                 await self._emit_event(clean_job_id, seq, event_type, data)
 
             workflow_result = turn_result.workflow_result
-            if decision == "approved":
+            if decision == "approved" and turn_result.outcome != "replayed":
                 for tool_name in _extract_completed_tools(workflow_result):
                     await emit("tool_call", {"tool": tool_name, "status": "completed"})
 
@@ -456,7 +549,20 @@ class RedisChatJobProcessor:
                 },
             )
             return turn_result
+        except asyncio.CancelledError:
+            if lease_lost.is_set():
+                logger.warning(
+                    "HITL resume aborted after losing Redis job lock (%s)",
+                    clean_job_id,
+                )
+                raise HitlDecisionInProgressError(
+                    "HITL job lock lease was lost during resumption"
+                ) from None
+            raise
         finally:
+            heartbeat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
             try:
                 await self._transport.release_job_lock(clean_job_id, self._worker_id)
             except Exception as exc:
@@ -526,6 +632,98 @@ class RedisChatJobProcessor:
         )
 
 
+class HitlDecisionStreamProcessor:
+    """Consume `stream:hitl_decisions` entries via the shared HitlDecisionCoordinator."""
+
+    def __init__(
+        self,
+        *,
+        transport: RedisStreamTransport,
+        coordinator: HitlDecisionCoordinator,
+        stream_key: str = "stream:hitl_decisions",
+        dlq_stream_key: str = "stream:hitl_decisions:dlq",
+        consumer_group: str = "orchestrator_hitl_workers",
+        worker_id: str | None = None,
+        max_delivery_attempts: int = 3,
+    ) -> None:
+        self._transport = transport
+        self._coordinator = coordinator
+        self._stream_key = stream_key
+        self._dlq_stream_key = dlq_stream_key
+        self._consumer_group = consumer_group
+        self._worker_id = worker_id or build_process_consumer_id(role="hitl")
+        self._max_delivery_attempts = max_delivery_attempts
+
+    @property
+    def worker_id(self) -> str:
+        return self._worker_id
+
+    @property
+    def stream_key(self) -> str:
+        return self._stream_key
+
+    @property
+    def consumer_group(self) -> str:
+        return self._consumer_group
+
+    async def process_entry(self, entry_id: str, fields: Mapping[Any, Any]) -> str:
+        """Process one `stream:hitl_decisions` entry safely without duplicating resumes."""
+        try:
+            payload = parse_hitl_decision_stream_fields(fields)
+        except HitlDecisionValidationError:
+            logger.warning("Malformed HITL decision stream entry (%s); routing to DLQ", entry_id)
+            await self._transport.add_to_dlq(
+                self._dlq_stream_key,
+                {"entry_id": entry_id, "error": "VALIDATION_ERROR"},
+            )
+            await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
+            return "invalid_dlq"
+
+        delivery_count = await self._transport.get_delivery_count(
+            self._stream_key,
+            self._consumer_group,
+            entry_id,
+        )
+        if delivery_count > self._max_delivery_attempts:
+            await self._transport.add_to_dlq(
+                self._dlq_stream_key,
+                {
+                    "entry_id": entry_id,
+                    "decision_id": str(payload.decision_id),
+                    "execution_id": str(payload.execution_id),
+                    "delivery_count": str(delivery_count),
+                    "error": "Max retries exceeded",
+                },
+            )
+            await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
+            return "dlq"
+
+        try:
+            outcome = await self._coordinator.process_decision(payload)
+        except HitlDecisionInProgressError:
+            # Another delivery holds the claim; keep unacked in PEL until completed or reclaimed.
+            return "in_progress"
+        except HitlCorrelationError as exc:
+            logger.warning(
+                "HITL decision correlation mismatch (%s); routing to DLQ",
+                type(exc).__name__,
+            )
+            await self._transport.add_to_dlq(
+                self._dlq_stream_key,
+                {
+                    "entry_id": entry_id,
+                    "decision_id": str(payload.decision_id),
+                    "execution_id": str(payload.execution_id),
+                    "error": "CONFLICT",
+                },
+            )
+            await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
+            return "correlation_rejected"
+
+        await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
+        return outcome.status
+
+
 class RedisChatWorker:
     """Async polling loop reclaiming idle PEL entries and consuming `stream:chat_jobs`."""
 
@@ -534,6 +732,7 @@ class RedisChatWorker:
         *,
         transport: RedisStreamTransport,
         processor: RedisChatJobProcessor,
+        hitl_processor: HitlDecisionStreamProcessor | None = None,
         stream_key: str = "stream:chat_jobs",
         consumer_group: str = "orchestrator_workers",
         read_count: int = 5,
@@ -543,6 +742,7 @@ class RedisChatWorker:
     ) -> None:
         self._transport = transport
         self._processor = processor
+        self._hitl_processor = hitl_processor
         self._stream_key = stream_key
         self._consumer_group = consumer_group
         self._read_count = read_count
@@ -551,23 +751,34 @@ class RedisChatWorker:
         self._semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
     async def startup(self) -> None:
-        """Ensure the consumer group exists before polling."""
+        """Ensure the consumer group(s) exist before polling."""
         await self._transport.ensure_consumer_group(self._stream_key, self._consumer_group)
+        if self._hitl_processor is not None:
+            await self._transport.ensure_consumer_group(
+                self._hitl_processor.stream_key,
+                self._hitl_processor.consumer_group,
+            )
 
-    async def run_once(self) -> int:
-        """Execute one reclaim + read pass and return the number of processed entries."""
+    async def _poll_stream(
+        self,
+        *,
+        stream_key: str,
+        consumer_group: str,
+        worker_id: str,
+        handler: Callable[[str, Mapping[Any, Any]], Awaitable[str]],
+    ) -> int:
         reclaimed = await self._transport.autoclaim(
-            self._stream_key,
-            self._consumer_group,
-            self._processor.worker_id,
+            stream_key,
+            consumer_group,
+            worker_id,
             min_idle_ms=self._reclaim_idle_ms,
             start_id="0-0",
             count=max(1, self._read_count * 2),
         )
         fresh = await self._transport.read_group(
-            self._stream_key,
-            self._consumer_group,
-            self._processor.worker_id,
+            stream_key,
+            consumer_group,
+            worker_id,
             count=self._read_count,
             block_ms=self._read_block_ms,
         )
@@ -578,18 +789,40 @@ class RedisChatWorker:
         async def _run_entry(entry_id: str, fields: Mapping[Any, Any]) -> None:
             async with self._semaphore:
                 try:
-                    await self._processor.process_entry(entry_id, fields)
+                    await handler(entry_id, fields)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
                     # Leave entry in PEL for XAUTOCLAIM retry and eventual DLQ after >3 deliveries.
                     logger.warning(
-                        "Job execution failed (%s); keeping entry in PEL for retry",
+                        "Stream entry execution failed (%s); keeping entry in PEL for retry",
                         type(exc).__name__,
                     )
 
         await asyncio.gather(*(_run_entry(eid, flds) for eid, flds in entries))
         return len(entries)
+
+    async def run_once(self) -> int:
+        """Execute one reclaim + read pass across configured streams and return entry count."""
+        tasks = [
+            self._poll_stream(
+                stream_key=self._stream_key,
+                consumer_group=self._consumer_group,
+                worker_id=self._processor.worker_id,
+                handler=self._processor.process_entry,
+            )
+        ]
+        if self._hitl_processor is not None:
+            tasks.append(
+                self._poll_stream(
+                    stream_key=self._hitl_processor.stream_key,
+                    consumer_group=self._hitl_processor.consumer_group,
+                    worker_id=self._hitl_processor.worker_id,
+                    handler=self._hitl_processor.process_entry,
+                )
+            )
+        counts = await asyncio.gather(*tasks)
+        return sum(counts)
 
     async def run_forever(
         self,
