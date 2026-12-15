@@ -99,11 +99,12 @@ class AggregationService(ResultAggregator):
     ) -> tuple[ExecutionDisposition, str | None]:
         total_tasks = len(outcomes)
         succeeded_count = sum(1 for o in outcomes if o.status == "succeeded")
+        skipped_count = sum(1 for o in outcomes if o.status == "skipped")
         failed_count = sum(1 for o in outcomes if o.status == "failed")
         blocked_count = sum(1 for o in outcomes if o.status == "blocked")
         cancelled_count = sum(1 for o in outcomes if o.status == "cancelled")
 
-        if succeeded_count == total_tasks:
+        if succeeded_count + skipped_count == total_tasks:
             return "completed", None
 
         if succeeded_count > 0:
@@ -127,4 +128,6 @@ class AggregationService(ResultAggregator):
             reasons.append(f"{blocked_count} task(s) blocked")
         if cancelled_count > 0:
             reasons.append(f"{cancelled_count} task(s) cancelled")
+        if skipped_count > 0 and not reasons:
+            return "completed", None
         return "failed", f"Execution failed: {', '.join(reasons)}"

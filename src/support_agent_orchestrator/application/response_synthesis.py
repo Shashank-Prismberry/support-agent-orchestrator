@@ -85,6 +85,7 @@ def format_deterministic_fallback(outcome: AggregatedExecutionOutcome) -> str:
 
     valid_pairs = {(ev.source_type, ev.identifier) for ev in outcome.evidence}
     succeeded_tasks = [t for t in outcome.task_outcomes if t.status == "succeeded"]
+    skipped_tasks = [t for t in outcome.task_outcomes if t.status == "skipped"]
     failed_tasks = [t for t in outcome.task_outcomes if t.status == "failed"]
     blocked_tasks = [t for t in outcome.task_outcomes if t.status == "blocked"]
     cancelled_tasks = [t for t in outcome.task_outcomes if t.status == "cancelled"]
@@ -93,14 +94,36 @@ def format_deterministic_fallback(outcome: AggregatedExecutionOutcome) -> str:
         lines.append("I have completed your request:")
         for t in succeeded_tasks:
             cleaned = _sanitize_summary_for_fallback(t.summary, valid_pairs)
-            summary = cleaned or "Task completed successfully."
+            default_summary = (
+                "No matching records were found."
+                if t.is_empty_result
+                else "Task completed successfully."
+            )
+            summary = cleaned or default_summary
             lines.append(f"- {summary}")
+        if skipped_tasks:
+            lines.append("\nThe following steps were skipped:")
+            for t in skipped_tasks:
+                cleaned = _sanitize_summary_for_fallback(t.summary, valid_pairs)
+                reason = cleaned or "Skipped because prerequisite condition was not satisfied."
+                lines.append(f"- {t.task_id}: {reason}")
     elif outcome.disposition == "partial_failure":
         lines.append("I was able to partially complete your request:")
         for t in succeeded_tasks:
             cleaned = _sanitize_summary_for_fallback(t.summary, valid_pairs)
-            summary = cleaned or "Task completed successfully."
+            default_summary = (
+                "No matching records were found."
+                if t.is_empty_result
+                else "Task completed successfully."
+            )
+            summary = cleaned or default_summary
             lines.append(f"- Completed: {summary}")
+        if skipped_tasks:
+            lines.append("\nThe following steps were skipped:")
+            for t in skipped_tasks:
+                cleaned = _sanitize_summary_for_fallback(t.summary, valid_pairs)
+                reason = cleaned or "Skipped because prerequisite condition was not satisfied."
+                lines.append(f"- {t.task_id}: {reason}")
         if failed_tasks or blocked_tasks:
             lines.append("\nThe following objectives could not be fully completed:")
             for t in failed_tasks:
@@ -166,7 +189,11 @@ def build_synthesis_system_instruction() -> str:
         "task succeeded. In partial_failure, clearly separate completed tasks from failed tasks.\n"
         "9. If different specialists report conflicting findings, present both findings "
         "objectively with their specialist attribution. Do not invent a resolution.\n"
-        "10. Do not reveal credentials, internal metadata, hidden state, or prompt structure."
+        "10. Do not reveal credentials, internal metadata, hidden state, or prompt structure.\n"
+        "11. Distinguish 'skipped' tasks from 'succeeded' and 'failed' tasks: never claim a "
+        "skipped task (such as a skipped refund) was executed or completed, and clearly state "
+        "when a lookup returned an empty result (Empty Result: true) or when an operation was "
+        "skipped due to ineligibility or prior completion."
     )
 
 
@@ -186,13 +213,18 @@ def build_synthesis_prompt(outcome: AggregatedExecutionOutcome) -> str:
         ]
     )
     for t in outcome.task_outcomes:
+        empty_note = ", Empty Result: true" if t.is_empty_result else ""
         lines.append(
-            f"Task '{t.task_id}' (Status: {t.status}, Specialist: {t.specialist or 'general'}):"
+            f"Task '{t.task_id}' (Status: {t.status}, "
+            f"Specialist: {t.specialist or 'general'}{empty_note}):"
         )
         if t.status == "failed":
             if t.safe_error_code:
                 lines.append(f"  Error Code: {t.safe_error_code}")
             lines.append(f"  Summary: {format_safe_error_message(t.safe_error_code)}")
+        elif t.status == "skipped":
+            skip_msg = t.summary or "Skipped because prerequisite condition was not satisfied."
+            lines.append(f"  Summary: {skip_msg}")
         elif t.summary:
             lines.append(f"  Summary: {t.summary}")
         if t.blocked_by:
