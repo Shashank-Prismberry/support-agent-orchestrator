@@ -144,7 +144,7 @@ async def test_specialist_dispatches_structured_tool_decision(
                 {"ticket_id": "769a2504-7c6c-5950-88f9-6382cfeafd12"}
                 if agent_name == "triage"
                 else {
-                    "invoice_id": "inv-1",
+                    "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                     "amount": "50.00",
                     "reason": "Test",
                     "idempotency_key": "idemp-quick",

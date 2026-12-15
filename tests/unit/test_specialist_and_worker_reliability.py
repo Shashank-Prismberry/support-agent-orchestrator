@@ -106,7 +106,10 @@ async def test_specialist_generator_bounded_retry_recovers_from_output_parser_ex
             _SpecialistDecisionWire(
                 decision="call_tool",
                 tool_name="issue_refund",
-                arguments_json='{"invoice_id": "inv-1", "amount": 120.0, "reason": "billing"}',
+                arguments_json=(
+                    '{"invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f", '
+                    '"amount": 120.0, "reason": "billing"}'
+                ),
             ),
         ]
     )

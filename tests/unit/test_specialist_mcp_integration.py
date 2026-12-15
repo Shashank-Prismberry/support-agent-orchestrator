@@ -283,7 +283,7 @@ async def test_triage_cannot_invoke_issue_refund():
             {
                 "tool_name": "issue_refund",
                 "arguments": {
-                    "invoice_id": "inv-1",
+                    "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                     "amount": "20.00",
                     "reason": "Test",
                     "idempotency_key": "idemp-12345678",
@@ -341,7 +341,7 @@ async def test_billing_can_invoke_billing_tools_and_not_triage_tools():
             {
                 "tool_name": "issue_refund",
                 "arguments": {
-                    "invoice_id": "inv-101",
+                    "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                     "amount": "50.00",
                     "reason": "Duplicate charge",
                     "idempotency_key": "idemp-billing-1",
@@ -352,7 +352,7 @@ async def test_billing_can_invoke_billing_tools_and_not_triage_tools():
         res_ok = await dispatcher.execute(_make_request("b_1", "billing"))
         assert res_ok.status == "succeeded"
         assert res_ok.evidence[0].source_type == "invoice"
-        assert res_ok.evidence[0].identifier == "inv-101"
+        assert res_ok.evidence[0].identifier == "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"
 
         for bad_tool, bad_args in (
             ("get_ticket_details", {"ticket_id": "TCK-1"}),
@@ -510,7 +510,7 @@ async def test_refund_gate_blocks_over_100_and_rejects_llm_approval_token():
             {
                 "tool_name": "issue_refund",
                 "arguments": {
-                    "invoice_id": "inv-1",
+                    "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                     "amount": "150.00",
                     "reason": "Outage",
                     "idempotency_key": "idemp-high-1",
@@ -528,7 +528,7 @@ async def test_refund_gate_blocks_over_100_and_rejects_llm_approval_token():
             {
                 "tool_name": "issue_refund",
                 "arguments": {
-                    "invoice_id": "inv-1",
+                    "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                     "amount": "50.00",
                     "reason": "Outage",
                     "idempotency_key": "idemp-tok-1",
@@ -555,7 +555,7 @@ async def test_invalid_refund_amount_never_invokes_mcp(amount: str):
             {
                 "tool_name": "issue_refund",
                 "arguments": {
-                    "invoice_id": "inv-1",
+                    "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                     "amount": amount,
                     "reason": "Test refund",
                     "idempotency_key": "idemp-invalid-1",

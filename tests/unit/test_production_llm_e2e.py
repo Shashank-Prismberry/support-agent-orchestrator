@@ -543,7 +543,7 @@ async def test_high_value_refund_is_blocked_before_mcp_invocation():
         "supervisor": selected("billing"),
         "specialist:billing:quick": call_tool(
             "issue_refund",
-            invoice_id="inv-1",
+            invoice_id="3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
             amount="250.00",
             reason="Service outage",
             idempotency_key="idem-12345678",
@@ -554,7 +554,9 @@ async def test_high_value_refund_is_blocked_before_mcp_invocation():
         graph, _ = _build(script, mcp_client=client)
         result = await graph.ainvoke(_graph_input(HumanMessage(content="Refund $250")))
 
-    assert "requires approval" in _final_text(result)
+    assert result.disposition == "waiting_for_approval"
+    assert result.interrupt_payload is not None
+    assert result.interrupt_payload["type"] == "refund_approval_required"
     assert mcp.calls == []
 
 

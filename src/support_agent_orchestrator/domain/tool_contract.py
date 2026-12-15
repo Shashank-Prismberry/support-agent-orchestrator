@@ -136,7 +136,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "description": "Pagination offset.",
                     },
                     "customer_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": (
                             "Optional customer UUID filter (staff with ticket.read:org only)."
@@ -148,7 +148,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "description": "If true, filter to caller's assigned tickets (staff only).",
                     },
                     "assigned_agent_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": "Optional assigned staff user UUID filter (staff only).",
                     },
@@ -174,14 +174,14 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "description": "Optional product name substring filter (case-insensitive).",
                     },
                     "created_after": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}],
                         "default": None,
                         "description": (
                             "Optional ISO-8601 lower bound on ticket creation timestamp."
                         ),
                     },
                     "created_before": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}],
                         "default": None,
                         "description": (
                             "Optional ISO-8601 upper bound on ticket creation timestamp."
@@ -202,7 +202,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "type": "object",
                 "properties": {
                     "agent_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": (
                             "Target staff user UUID (defaults to caller when omitted and "
@@ -315,7 +315,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "description": "If true, scope metrics to caller's assigned tickets.",
                     },
                     "assigned_agent_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": "Optional staff user UUID filter.",
                     },
@@ -360,17 +360,23 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "description": "Issue category.",
                     },
                     "priority": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [
+                            {"type": "string", "enum": ["low", "medium", "high", "urgent"]},
+                            {"type": "null"},
+                        ],
                         "default": "medium",
                         "description": "Urgency: 'low', 'medium', 'high', 'urgent'.",
                     },
                     "customer_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": "Target customer UUID (staff only).",
                     },
                     "channel": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [
+                            {"type": "string", "enum": ["web", "chat", "email", "phone"]},
+                            {"type": "null"},
+                        ],
                         "default": "web",
                         "description": "Intake channel: 'web', 'chat', 'email', 'phone'.",
                     },
@@ -380,7 +386,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "description": "Optional product name context.",
                     },
                     "invoice_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": "Deprecated compatibility field.",
                     },
@@ -536,12 +542,12 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "type": "object",
                 "properties": {
                     "customer_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": "Optional customer UUID filter (staff only).",
                     },
                     "ticket_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": "Optional ticket UUID filter.",
                     },
@@ -587,6 +593,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "properties": {
                     "invoice_id": {
                         "type": "string",
+                        "format": "uuid",
                         "description": "Invoice unique identifier (UUID).",
                     },
                 },
@@ -602,6 +609,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "properties": {
                     "invoice_id": {
                         "type": "string",
+                        "format": "uuid",
                         "description": "Invoice UUID to refund.",
                     },
                     "amount": {
@@ -666,7 +674,7 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "type": "object",
                 "properties": {
                     "customer_id": {
-                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
                         "description": (
                             "Target customer UUID (required for staff; optional self-lookup "

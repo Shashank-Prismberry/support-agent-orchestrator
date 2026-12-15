@@ -267,6 +267,7 @@ class SpecialistNode:
                 extract_pending_refund_approval,
                 get_execution_idempotency_job_id,
                 get_request_approval_token,
+                validate_tool_arguments,
             )
 
             if (
@@ -279,6 +280,24 @@ class SpecialistNode:
                 )
                 if derived_refund_key is not None:
                     call_arguments["idempotency_key"] = derived_refund_key
+
+            validation_err = validate_tool_arguments(clean_tool_name, call_arguments)
+            if validation_err is not None:
+                validation_failure = TaskResult(
+                    task_id=deterministic_task_id,
+                    status="failed",
+                    summary=validation_err,
+                    safe_error_code="VALIDATION_ERROR",
+                    evidence=(),
+                )
+                return {
+                    "messages": [
+                        AIMessage(
+                            content=_format_quick_context_task_result(validation_failure)
+                        )
+                    ],
+                    "last_task_result": validation_failure,
+                }
 
             if get_request_approval_token() is None:
                 pending = extract_pending_refund_approval(call_arguments)

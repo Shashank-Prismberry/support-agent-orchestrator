@@ -330,7 +330,7 @@ async def test_refund_approval_gate_and_failed_mcp_no_fabricated_evidence() -> N
                     "tool_name": "issue_refund",
                     "arguments_json": json.dumps(
                         {
-                            "invoice_id": "INV-9",
+                            "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                             "amount": "150.00",
                             "reason": "dup",
                             "idempotency_key": "idem-key-0001",
@@ -341,7 +341,10 @@ async def test_refund_approval_gate_and_failed_mcp_no_fabricated_evidence() -> N
         ),  # type: ignore[arg-type]
     )
     mcp = _FakeMCPClient(
-        _FakeMCPResult(success=True, data={"invoice_id": "INV-9", "amount": "50.00"})
+        _FakeMCPResult(
+            success=True,
+            data={"invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f", "amount": "50.00"},
+        )
     )
     dispatcher = SpecialistTaskDispatcher(billing=over_gen, mcp_client=mcp)
     res_over = await dispatcher.execute(_task_request("billing"))
@@ -358,7 +361,7 @@ async def test_refund_approval_gate_and_failed_mcp_no_fabricated_evidence() -> N
                     "tool_name": "issue_refund",
                     "arguments_json": json.dumps(
                         {
-                            "invoice_id": "INV-9",
+                            "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                             "amount": "50.00",
                             "reason": "dup",
                             "idempotency_key": "idem-key-0002",

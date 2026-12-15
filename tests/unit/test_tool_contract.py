@@ -134,7 +134,7 @@ VALID_ARGUMENTS = [
     (
         "issue_refund",
         {
-            "invoice_id": "inv-1",
+            "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
             "amount": "50.00",
             "reason": "Duplicate charge",
             "idempotency_key": "idem-12345678",

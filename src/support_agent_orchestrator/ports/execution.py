@@ -1,6 +1,8 @@
 """Provider-independent execution port and request models for specialist tasks."""
 
-from typing import Annotated, Protocol, runtime_checkable
+import json
+from collections.abc import Mapping
+from typing import Annotated, Any, Protocol, runtime_checkable
 
 from pydantic import (
     BaseModel,
@@ -28,6 +30,32 @@ DependencySummary = Annotated[
 MAX_DEPENDENCY_SUMMARIES = 10
 MAX_DEPENDENCY_SUMMARY_CHARACTERS = 1000
 MAX_TOTAL_DEPENDENCY_CHARACTERS = 5000
+MAX_DEPENDENCY_STRUCTURED_ITEMS = 10
+MAX_DEPENDENCY_STRUCTURED_CHARACTERS = 5000
+
+
+class DependencyStructuredOutput(BaseModel):
+    """Bounded structured records propagated from a completed upstream task."""
+
+    task_id: TaskId
+    records: tuple[dict[str, Any], ...] = Field(
+        default=(), max_length=MAX_DEPENDENCY_STRUCTURED_ITEMS
+    )
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        strict=True,
+    )
+
+    @field_validator("records", mode="before")
+    @classmethod
+    def _wrap_records(cls, value: object) -> object:
+        if isinstance(value, list):
+            return tuple(dict(item) if isinstance(item, Mapping) else item for item in value)
+        if isinstance(value, tuple):
+            return tuple(dict(item) if isinstance(item, Mapping) else item for item in value)
+        return value
 
 
 class SpecialistTaskRequest(BaseModel):
@@ -38,6 +66,9 @@ class SpecialistTaskRequest(BaseModel):
     objective: TaskObjective
     expected_outputs: tuple[ExpectedOutput, ...] = Field(min_length=1, max_length=10)
     dependency_summaries: tuple[DependencySummary, ...] = Field(
+        default=(), max_length=MAX_DEPENDENCY_SUMMARIES
+    )
+    dependency_structured_outputs: tuple[DependencyStructuredOutput, ...] = Field(
         default=(), max_length=MAX_DEPENDENCY_SUMMARIES
     )
     user_context: TrustedUserContext | None = None
@@ -63,6 +94,13 @@ class SpecialistTaskRequest(BaseModel):
             return tuple(value)
         return value
 
+    @field_validator("dependency_structured_outputs", mode="before")
+    @classmethod
+    def _wrap_dependency_structured_outputs(cls, value: object) -> object:
+        if isinstance(value, list):
+            return tuple(value)
+        return value
+
     @model_validator(mode="after")
     def validate_dependency_summary_bounds(self) -> "SpecialistTaskRequest":
         total_len = sum(len(summary) for summary in self.dependency_summaries)
@@ -70,6 +108,18 @@ class SpecialistTaskRequest(BaseModel):
             raise ValueError(
                 f"Total dependency summary length ({total_len}) exceeds "
                 f"the maximum allowed {MAX_TOTAL_DEPENDENCY_CHARACTERS} characters"
+            )
+        structured_payload = [
+            {"task_id": item.task_id, "records": list(item.records)}
+            for item in self.dependency_structured_outputs
+        ]
+        structured_len = len(
+            json.dumps(structured_payload, separators=(",", ":"), sort_keys=True)
+        )
+        if structured_len > MAX_DEPENDENCY_STRUCTURED_CHARACTERS:
+            raise ValueError(
+                f"Total dependency structured output length ({structured_len}) exceeds "
+                f"the maximum allowed {MAX_DEPENDENCY_STRUCTURED_CHARACTERS} characters"
             )
         return self
 

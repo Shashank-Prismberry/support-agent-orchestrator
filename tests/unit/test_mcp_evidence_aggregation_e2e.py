@@ -204,7 +204,7 @@ async def test_aggregation_and_response_synthesis_scenarios():
                 {
                     "tool_name": "issue_refund",
                     "arguments": {
-                        "invoice_id": "inv-1",
+                        "invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
                         "amount": "250.00",
                         "reason": "Outage",
                         "idempotency_key": "idemp-12345678",
