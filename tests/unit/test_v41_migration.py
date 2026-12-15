@@ -328,6 +328,14 @@ async def test_real_streamable_http_transport_headers_discovery_and_concurrency(
         return {"success": True, "data": {"tickets": []}, "error": None}
 
     @server_app.tool()
+    async def get_assigned_tickets(unassigned_only: bool = False) -> dict[str, Any]:
+        return {"success": True, "data": [], "error": None}
+
+    @server_app.tool()
+    async def get_ticket_summary(days: int | None = None) -> dict[str, Any]:
+        return {"success": True, "data": {"total_tickets": 0}, "error": None}
+
+    @server_app.tool()
     async def create_ticket(
         title: str | None = None,
         description: str = "",
@@ -345,6 +353,10 @@ async def test_real_streamable_http_transport_headers_discovery_and_concurrency(
         }
 
     @server_app.tool()
+    async def get_ticket_messages(ticket_id: str) -> dict[str, Any]:
+        return {"success": True, "data": [], "error": None}
+
+    @server_app.tool()
     async def get_internal_notes(ticket_id: str) -> dict[str, Any]:
         return {"success": True, "data": [], "error": None}
 
@@ -359,6 +371,14 @@ async def test_real_streamable_http_transport_headers_discovery_and_concurrency(
         return {"success": True, "data": {"id": "M-1"}, "error": None}
 
     @server_app.tool()
+    async def list_invoices(status: str | None = None) -> dict[str, Any]:
+        return {"success": True, "data": [], "error": None}
+
+    @server_app.tool()
+    async def get_invoice_details(invoice_id: str) -> dict[str, Any]:
+        return {"success": True, "data": {"id": invoice_id}, "error": None}
+
+    @server_app.tool()
     async def issue_refund(
         invoice_id: str, amount: str, reason: str, idempotency_key: str
     ) -> dict[str, Any]:
@@ -367,6 +387,14 @@ async def test_real_streamable_http_transport_headers_discovery_and_concurrency(
             "data": {"invoice_id": invoice_id, "amount": amount},
             "error": None,
         }
+
+    @server_app.tool()
+    async def search_customers(query: str | None = None) -> dict[str, Any]:
+        return {"success": True, "data": [], "error": None}
+
+    @server_app.tool()
+    async def get_customer_profile(customer_id: str | None = None) -> dict[str, Any]:
+        return {"success": True, "data": {"id": customer_id or "CUST-1"}, "error": None}
 
     @server_app.tool()
     async def check_health() -> dict[str, Any]:

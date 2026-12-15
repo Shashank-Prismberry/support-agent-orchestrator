@@ -209,16 +209,23 @@ class MockMCPClient:
             required_map = {
                 "get_ticket_details": {"ticket.read:org", "ticket.read:own"},
                 "search_tickets": {"ticket.read:org", "ticket.read:own"},
+                "get_assigned_tickets": {"ticket.read:org"},
+                "get_ticket_summary": {"ticket.read:org"},
                 "create_ticket": {"ticket.write:org", "ticket.write:own"},
                 "update_ticket_status": {
                     "ticket.status:update",
                     "ticket.read:own",
                     "ticket.write:own",
                 },
+                "get_ticket_messages": {"ticket.read:org", "ticket.read:own"},
                 "get_internal_notes": {"ticket.note:read"},
                 "add_internal_note": {"ticket.note:write"},
                 "add_ticket_message": {"ticket.write:org", "ticket.write:own"},
+                "list_invoices": {"ticket.read:org", "refund.issue", "ticket.read:own"},
+                "get_invoice_details": {"ticket.read:org", "refund.issue", "ticket.read:own"},
                 "issue_refund": {"refund.issue"},
+                "search_customers": {"ticket.read:org"},
+                "get_customer_profile": {"ticket.read:org", "ticket.read:own"},
             }
             needed = required_map.get(tool_name, set())
             if needed and not needed.intersection(perms):
@@ -408,6 +415,19 @@ class MockMCPClient:
 
         query = args.get("query")
         category = args.get("category")
+        channel = args.get("channel")
+        if channel and str(channel).lower() not in VALID_CHANNELS:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid channel '{channel}'. Must be one of {sorted(VALID_CHANNELS)}.",
+            )
+        if args.get("unassigned_only") and (
+            args.get("assigned_to_me") or args.get("assigned_agent_id")
+        ):
+            return error_response(
+                "VALIDATION_ERROR",
+                "Cannot combine 'unassigned_only' with 'assigned_to_me' or 'assigned_agent_id'.",
+            )
 
         return success_response(
             {
@@ -423,8 +443,104 @@ class MockMCPClient:
                         "status": status or "open",
                         "priority": priority or "medium",
                         "category": category or "billing",
+                        "channel": str(channel).lower() if channel else "web",
+                        "product_name": args.get("product_name") or "AI Assistant Copilot",
                     }
                 ],
+            }
+        )
+
+    def _handle_get_assigned_tickets(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        status = args.get("status")
+        if status and status not in VALID_TICKET_STATUSES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid status '{status}'. Must be one of {sorted(VALID_TICKET_STATUSES)}.",
+            )
+        priority = args.get("priority")
+        if priority and priority not in VALID_TICKET_PRIORITIES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid priority '{priority}'. Must be one of {sorted(VALID_TICKET_PRIORITIES)}.",
+            )
+        limit = args.get("limit", 10)
+        offset = args.get("offset", 0)
+        if not isinstance(limit, int) or limit < 1 or limit > 50:
+            return error_response(
+                "VALIDATION_ERROR", "Field 'limit' must be an integer between 1 and 50."
+            )
+        if not isinstance(offset, int) or offset < 0:
+            return error_response(
+                "VALIDATION_ERROR", "Field 'offset' must be a non-negative integer."
+            )
+        unassigned_only = bool(args.get("unassigned_only", False))
+        agent_id = (
+            None
+            if unassigned_only
+            else (args.get("agent_id") or "bbbbbbb1-1111-1111-1111-111111111111")
+        )
+        return success_response(
+            [
+                {
+                    "id": "TCK-1001" if not unassigned_only else "TCK-1002",
+                    "ticket_id": "TCK-1001" if not unassigned_only else "TCK-1002",
+                    "assigned_agent_id": agent_id,
+                    "title": (
+                        "Unassigned backlog ticket"
+                        if unassigned_only
+                        else "Assigned ticket for support agent"
+                    ),
+                    "status": status or "open",
+                    "priority": priority or "high",
+                    "category": (args.get("category") or "billing"),
+                }
+            ]
+        )
+
+    def _handle_get_ticket_summary(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        days = args.get("days")
+        if days is not None and (
+            isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > 365
+        ):
+            return error_response(
+                "VALIDATION_ERROR", "'days' must be an integer between 1 and 365."
+            )
+        category = args.get("category")
+        if category and str(category).lower() not in VALID_TICKET_CATEGORIES:
+            return error_response("VALIDATION_ERROR", f"Invalid category '{category}'.")
+        priority = args.get("priority")
+        if priority and str(priority).lower() not in VALID_TICKET_PRIORITIES:
+            return error_response("VALIDATION_ERROR", f"Invalid priority '{priority}'.")
+        channel = args.get("channel")
+        if channel and str(channel).lower() not in VALID_CHANNELS:
+            return error_response("VALIDATION_ERROR", f"Invalid channel '{channel}'.")
+        return success_response(
+            {
+                "org_id": "11111111-1111-1111-1111-111111111111",
+                "filters": {
+                    "days": days,
+                    "category": str(category).lower() if category else None,
+                    "priority": str(priority).lower() if priority else None,
+                    "channel": str(channel).lower() if channel else None,
+                    "assigned_agent_id": args.get("assigned_agent_id"),
+                },
+                "total_tickets": 12,
+                "unassigned_count": 3,
+                "by_status": {"open": 5, "in_progress": 3, "resolved": 4},
+                "by_priority": {"medium": 7, "high": 5},
+                "by_category": {"billing": 6, "technical": 6},
+                "by_channel": {"web": 6, "chat": 6},
+                "avg_csat_rating": "4.50",
+                "avg_first_response_minutes": "15.00",
+                "avg_resolution_minutes": "120.00",
             }
         )
 
@@ -568,6 +684,31 @@ class MockMCPClient:
             }
         )
 
+    def _handle_get_ticket_messages(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        ticket_id = args.get("ticket_id")
+        if not ticket_id or not str(ticket_id).strip():
+            return error_response("VALIDATION_ERROR", "Field 'ticket_id' is required.")
+        str_id = str(ticket_id).strip()
+        if str_id in ("NOT_FOUND", "non-existent", "99999"):
+            return error_response("NOT_FOUND", f"Ticket with ID '{str_id}' not found.")
+        return success_response(
+            [
+                {
+                    "id": "msg-1001",
+                    "org_id": "11111111-1111-1111-1111-111111111111",
+                    "ticket_id": str_id,
+                    "sender_type": "customer",
+                    "sender_id": "ccccccc1-1111-1111-1111-111111111111",
+                    "body": "Please check my recent subscription invoice.",
+                    "created_at": "2026-11-30T16:05:00Z",
+                }
+            ]
+        )
+
     def _handle_get_internal_notes(
         self,
         args: dict[str, Any],
@@ -703,6 +844,119 @@ class MockMCPClient:
                 "status": "processed",
                 "idempotency_key": str(idempotency_key),
                 "processed_at": "2026-11-30T16:15:00Z",
+            }
+        )
+
+    def _handle_list_invoices(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        status = args.get("status")
+        if status and status not in {"paid", "pending", "refunded", "partially_refunded"}:
+            return error_response("VALIDATION_ERROR", f"Invalid invoice status '{status}'.")
+        return success_response(
+            [
+                {
+                    "id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
+                    "org_id": "11111111-1111-1111-1111-111111111111",
+                    "customer_id": (
+                        args.get("customer_id") or "ccccccc2-2222-2222-2222-222222222222"
+                    ),
+                    "ticket_id": args.get("ticket_id") or "769a2504-7c6c-5950-88f9-6382cfeafd12",
+                    "product_name": args.get("product_name") or "AI Assistant Copilot",
+                    "amount": "500.00",
+                    "currency": "USD",
+                    "status": status or "paid",
+                    "refunded_amount": "0.00",
+                    "remaining_balance": "500.00",
+                    "refund_eligible": True,
+                    "created_at": "2026-11-20T10:00:00Z",
+                    "updated_at": "2026-11-20T10:00:00Z",
+                }
+            ]
+        )
+
+    def _handle_get_invoice_details(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        invoice_id = args.get("invoice_id")
+        if not invoice_id or not str(invoice_id).strip():
+            return error_response("VALIDATION_ERROR", "Field 'invoice_id' is required.")
+        str_inv_id = str(invoice_id).strip()
+        if str_inv_id in ("NOT_FOUND", "inv-not-found"):
+            return error_response("NOT_FOUND", f"Invoice '{str_inv_id}' not found.")
+        return success_response(
+            {
+                "id": str_inv_id,
+                "org_id": "11111111-1111-1111-1111-111111111111",
+                "customer_id": "ccccccc2-2222-2222-2222-222222222222",
+                "ticket_id": "769a2504-7c6c-5950-88f9-6382cfeafd12",
+                "product_name": "AI Assistant Copilot",
+                "amount": "500.00",
+                "currency": "USD",
+                "status": "paid",
+                "refunded_amount": "0.00",
+                "remaining_balance": "500.00",
+                "refund_eligible": True,
+                "created_at": "2026-11-20T10:00:00Z",
+                "updated_at": "2026-11-20T10:00:00Z",
+            }
+        )
+
+    def _handle_search_customers(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        limit = args.get("limit", 10)
+        offset = args.get("offset", 0)
+        if not isinstance(limit, int) or limit < 1 or limit > 50:
+            return error_response("VALIDATION_ERROR", "Field 'limit' must be 1-50.")
+        if not isinstance(offset, int) or offset < 0:
+            return error_response("VALIDATION_ERROR", "Field 'offset' must be >= 0.")
+        query = args.get("query")
+        return success_response(
+            [
+                {
+                    "id": "ccccccc2-2222-2222-2222-222222222222",
+                    "org_id": "11111111-1111-1111-1111-111111111111",
+                    "user_id": "ccccccc1-1111-1111-1111-111111111111",
+                    "full_name": f"Charlie Lean ({query})" if query else "Charlie Lean",
+                    "email": "charlie@customer.com",
+                    "phone": "+1-555-0101",
+                    "age": 29,
+                    "gender": "non-binary",
+                    "metadata": {"tier": "enterprise", "region": "us-east"},
+                    "created_at": "2026-11-20T10:00:00Z",
+                    "updated_at": "2026-11-20T10:00:00Z",
+                }
+            ]
+        )
+
+    def _handle_get_customer_profile(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        cid = str(args.get("customer_id") or "ccccccc2-2222-2222-2222-222222222222").strip()
+        if cid in ("NOT_FOUND", "cust-not-found"):
+            return error_response("NOT_FOUND", f"Customer '{cid}' not found.")
+        return success_response(
+            {
+                "id": cid,
+                "org_id": "11111111-1111-1111-1111-111111111111",
+                "user_id": "ccccccc1-1111-1111-1111-111111111111",
+                "full_name": "Charlie Lean",
+                "email": "charlie@customer.com",
+                "phone": "+1-555-0101",
+                "age": 29,
+                "gender": "non-binary",
+                "metadata": {"tier": "enterprise", "region": "us-east"},
+                "created_at": "2026-11-20T10:00:00Z",
+                "updated_at": "2026-11-20T10:00:00Z",
             }
         )
 

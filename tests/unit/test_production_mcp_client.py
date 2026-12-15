@@ -88,7 +88,7 @@ async def test_connection_initialization_and_clean_shutdown():
         assert fake.entered is True
         assert fake.exited is False
         tools = await client.discover_tools()
-        assert len(tools) == 8
+        assert len(tools) == len(CANONICAL_TOOL_NAMES)
     assert fake.exited is True
 
 
@@ -174,7 +174,56 @@ async def test_invoke_all_eight_canonical_tools_with_meta_forwarding():
         )
         assert res8.success is True
 
-    assert len(fake.recorded_calls) == 8
+        res9 = await client.call_tool(
+            "get_assigned_tickets",
+            {"unassigned_only": False},
+            user_context=user_context,
+        )
+        assert res9.success is True
+
+        res10 = await client.call_tool(
+            "get_ticket_summary",
+            {"days": 30},
+            user_context=user_context,
+        )
+        assert res10.success is True
+
+        res11 = await client.call_tool(
+            "get_ticket_messages",
+            {"ticket_id": "TCK-1"},
+            user_context=user_context,
+        )
+        assert res11.success is True
+
+        res12 = await client.call_tool(
+            "list_invoices",
+            {"status": "paid"},
+            user_context=user_context,
+        )
+        assert res12.success is True
+
+        res13 = await client.call_tool(
+            "get_invoice_details",
+            {"invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"},
+            user_context=user_context,
+        )
+        assert res13.success is True
+
+        res14 = await client.call_tool(
+            "search_customers",
+            {"query": "Charlie"},
+            user_context=user_context,
+        )
+        assert res14.success is True
+
+        res15 = await client.call_tool(
+            "get_customer_profile",
+            {"customer_id": "ccccccc2-2222-2222-2222-222222222222"},
+            user_context=user_context,
+        )
+        assert res15.success is True
+
+    assert len(fake.recorded_calls) == len(CANONICAL_TOOL_NAMES)
     for call in fake.recorded_calls:
         assert call["meta"]["context"] == user_context.to_mcp_context_payload()
         assert call["meta"]["internal_service_key"] == "test-svc-key"

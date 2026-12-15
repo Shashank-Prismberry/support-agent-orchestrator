@@ -135,10 +135,21 @@ def _extract_completed_tools(workflow_result: WorkflowResult | None) -> list[str
     if outcome is not None and getattr(outcome, "evidence", None):
         for ref in outcome.evidence:
             src = getattr(ref, "source_type", None)
+            ref_summary = str(getattr(ref, "summary", "") or "")
             if src == "invoice":
-                tools.append("issue_refund")
+                if ref_summary.startswith("Refund "):
+                    tools.append("issue_refund")
+                else:
+                    tools.append("invoice_lookup")
             elif src == "ticket":
                 tools.append("ticket_lookup")
+            elif src == "system":
+                if ref_summary.startswith("Queue summary:"):
+                    tools.append("get_ticket_summary")
+                elif ref_summary.startswith("Customer"):
+                    tools.append("customer_lookup")
+                else:
+                    tools.append("system_lookup")
     if not tools and isinstance(workflow_result.state, Mapping):
         active = workflow_result.state.get("active_agent")
         if isinstance(active, str) and active:

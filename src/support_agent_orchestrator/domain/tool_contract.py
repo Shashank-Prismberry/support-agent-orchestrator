@@ -1,4 +1,4 @@
-"""Production-owned canonical contract for the eight Contract v4.1 MCP tools.
+"""Production-owned canonical contract for the Contract v4.1 MCP tools.
 
 This module is the single production definition of the application-facing MCP tool
 surface. Capability adapters, the specialist dispatcher and test doubles all consume
@@ -30,12 +30,19 @@ class CanonicalToolDefinition:
 CANONICAL_TOOL_NAMES: Final[tuple[str, ...]] = (
     "get_ticket_details",
     "search_tickets",
+    "get_assigned_tickets",
+    "get_ticket_summary",
     "create_ticket",
     "update_ticket_status",
+    "get_ticket_messages",
     "get_internal_notes",
     "add_internal_note",
     "add_ticket_message",
+    "list_invoices",
+    "get_invoice_details",
     "issue_refund",
+    "search_customers",
+    "get_customer_profile",
 )
 
 MUTATING_IDEMPOTENT_TOOL_NAMES: Final[frozenset[str]] = frozenset(
@@ -55,7 +62,7 @@ _IDEMPOTENCY_KEY_PROPERTY: Final[dict[str, Any]] = {
 
 
 def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
-    """Construct explicit, clean model-visible schemas for the eight canonical tools.
+    """Construct explicit, clean model-visible schemas for all canonical MCP tools.
 
     CRITICAL SECURITY INVARIANT:
     Model-visible schemas must NEVER include authentication, identity, or service keys:
@@ -127,6 +134,190 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
                         "description": "Pagination offset.",
+                    },
+                    "customer_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional customer UUID filter (staff with ticket.read:org only)."
+                        ),
+                    },
+                    "assigned_to_me": {
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+                        "default": False,
+                        "description": "If true, filter to caller's assigned tickets (staff only).",
+                    },
+                    "assigned_agent_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional assigned staff user UUID filter (staff only).",
+                    },
+                    "unassigned_only": {
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+                        "default": False,
+                        "description": "If true, return only unassigned tickets (staff only).",
+                    },
+                    "channel": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["web", "chat", "email", "phone"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional intake channel filter.",
+                    },
+                    "product_name": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional product name substring filter (case-insensitive).",
+                    },
+                    "created_after": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional ISO-8601 lower bound on ticket creation timestamp."
+                        ),
+                    },
+                    "created_before": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional ISO-8601 upper bound on ticket creation timestamp."
+                        ),
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        ),
+        "get_assigned_tickets": CanonicalToolDefinition(
+            name="get_assigned_tickets",
+            description=(
+                "Retrieve tickets assigned to a staff agent or the unassigned "
+                "organization queue."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "agent_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Target staff user UUID (defaults to caller when omitted and "
+                            "unassigned_only is false)."
+                        ),
+                    },
+                    "unassigned_only": {
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+                        "default": False,
+                        "description": (
+                            "If true, overrides agent_id and returns unassigned tickets."
+                        ),
+                    },
+                    "status": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["open", "in_progress", "resolved", "closed"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional ticket status filter.",
+                    },
+                    "priority": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["low", "medium", "high", "urgent"]},
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional priority filter.",
+                    },
+                    "category": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional category filter.",
+                    },
+                    "limit": {
+                        "anyOf": [
+                            {"type": "integer", "minimum": 1, "maximum": 50},
+                            {"type": "null"},
+                        ],
+                        "default": 10,
+                        "description": "Max results to return (default: 10).",
+                    },
+                    "offset": {
+                        "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+                        "default": 0,
+                        "description": "Pagination offset.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        ),
+        "get_ticket_summary": CanonicalToolDefinition(
+            name="get_ticket_summary",
+            description=(
+                "Retrieve organization queue counts, status/priority breakdowns, CSAT average, "
+                "and live SLA timing metrics (staff-only)."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "days": {
+                        "anyOf": [
+                            {"type": "integer", "minimum": 1, "maximum": 365},
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional rolling lookback window in days (1-365).",
+                    },
+                    "category": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": [
+                                    "billing",
+                                    "technical",
+                                    "account",
+                                    "general",
+                                    "product",
+                                    "security",
+                                ],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional category filter.",
+                    },
+                    "priority": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["low", "medium", "high", "urgent"]},
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional priority filter.",
+                    },
+                    "channel": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["chat", "web", "email", "phone"]},
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional intake channel filter.",
+                    },
+                    "assigned_to_me": {
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+                        "default": False,
+                        "description": "If true, scope metrics to caller's assigned tickets.",
+                    },
+                    "assigned_agent_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional staff user UUID filter.",
                     },
                 },
                 "required": [],
@@ -225,6 +416,34 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "additionalProperties": False,
             },
         ),
+        "get_ticket_messages": CanonicalToolDefinition(
+            name="get_ticket_messages",
+            description="Retrieve public conversation messages for a support ticket.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "ticket_id": {
+                        "anyOf": [{"type": "string"}, {"type": "integer"}],
+                        "description": "Target ticket UUID.",
+                    },
+                    "limit": {
+                        "anyOf": [
+                            {"type": "integer", "minimum": 1, "maximum": 100},
+                            {"type": "null"},
+                        ],
+                        "default": 50,
+                        "description": "Max public messages to return (default: 50).",
+                    },
+                    "offset": {
+                        "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+                        "default": 0,
+                        "description": "Pagination offset.",
+                    },
+                },
+                "required": ["ticket_id"],
+                "additionalProperties": False,
+            },
+        ),
         "get_internal_notes": CanonicalToolDefinition(
             name="get_internal_notes",
             description="Retrieve staff-only internal notes for a ticket.",
@@ -310,6 +529,71 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "additionalProperties": False,
             },
         ),
+        "list_invoices": CanonicalToolDefinition(
+            name="list_invoices",
+            description="List billing or customer invoices within caller scope.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "customer_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional customer UUID filter (staff only).",
+                    },
+                    "ticket_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional ticket UUID filter.",
+                    },
+                    "status": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["paid", "pending", "refunded", "partially_refunded"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional invoice status filter.",
+                    },
+                    "product_name": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional product name substring filter.",
+                    },
+                    "limit": {
+                        "anyOf": [
+                            {"type": "integer", "minimum": 1, "maximum": 50},
+                            {"type": "null"},
+                        ],
+                        "default": 10,
+                        "description": "Max invoices to return (default: 10).",
+                    },
+                    "offset": {
+                        "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+                        "default": 0,
+                        "description": "Pagination offset.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        ),
+        "get_invoice_details": CanonicalToolDefinition(
+            name="get_invoice_details",
+            description="Retrieve invoice details and remaining refundable balance.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "invoice_id": {
+                        "type": "string",
+                        "description": "Invoice unique identifier (UUID).",
+                    },
+                },
+                "required": ["invoice_id"],
+                "additionalProperties": False,
+            },
+        ),
         "issue_refund": CanonicalToolDefinition(
             name="issue_refund",
             description="Execute customer invoice refund.",
@@ -341,6 +625,56 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                     },
                 },
                 "required": ["invoice_id", "amount", "reason", "idempotency_key"],
+                "additionalProperties": False,
+            },
+        ),
+        "search_customers": CanonicalToolDefinition(
+            name="search_customers",
+            description="Search customer CRM profiles within caller organization (staff-only).",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Search string matched against customer full name, email, or phone."
+                        ),
+                    },
+                    "limit": {
+                        "anyOf": [
+                            {"type": "integer", "minimum": 1, "maximum": 50},
+                            {"type": "null"},
+                        ],
+                        "default": 10,
+                        "description": "Maximum customer profiles to return (default: 10).",
+                    },
+                    "offset": {
+                        "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
+                        "default": 0,
+                        "description": "Pagination offset.",
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        ),
+        "get_customer_profile": CanonicalToolDefinition(
+            name="get_customer_profile",
+            description="Retrieve customer CRM profile details within caller scope.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "customer_id": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Target customer UUID (required for staff; optional self-lookup "
+                            "for customers)."
+                        ),
+                    },
+                },
+                "required": [],
                 "additionalProperties": False,
             },
         ),

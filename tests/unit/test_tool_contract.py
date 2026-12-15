@@ -19,16 +19,40 @@ from support_agent_orchestrator.infrastructure.adapters.mock_mcp import MockMCPC
 CONTRACT_REQUIRED_ARGUMENTS: dict[str, list[str]] = {
     "get_ticket_details": ["ticket_id"],
     "search_tickets": [],
+    "get_assigned_tickets": [],
+    "get_ticket_summary": [],
     "create_ticket": [],
     "update_ticket_status": ["ticket_id", "status"],
+    "get_ticket_messages": ["ticket_id"],
     "get_internal_notes": ["ticket_id"],
     "add_internal_note": ["ticket_id", "note"],
     "add_ticket_message": ["ticket_id", "body"],
+    "list_invoices": [],
+    "get_invoice_details": ["invoice_id"],
     "issue_refund": ["invoice_id", "amount", "reason", "idempotency_key"],
+    "search_customers": [],
+    "get_customer_profile": [],
 }
 CONTRACT_ARGUMENTS: dict[str, set[str]] = {
     "get_ticket_details": {"ticket_id"},
     "search_tickets": {"query", "status", "limit"},
+    "get_assigned_tickets": {
+        "agent_id",
+        "unassigned_only",
+        "status",
+        "priority",
+        "category",
+        "limit",
+        "offset",
+    },
+    "get_ticket_summary": {
+        "days",
+        "category",
+        "priority",
+        "channel",
+        "assigned_to_me",
+        "assigned_agent_id",
+    },
     "create_ticket": {
         "title",
         "description",
@@ -38,14 +62,31 @@ CONTRACT_ARGUMENTS: dict[str, set[str]] = {
         "idempotency_key",
     },
     "update_ticket_status": {"ticket_id", "status", "idempotency_key"},
+    "get_ticket_messages": {"ticket_id", "limit", "offset"},
     "get_internal_notes": {"ticket_id", "limit", "offset"},
     "add_internal_note": {"ticket_id", "note", "idempotency_key"},
     "add_ticket_message": {"ticket_id", "body", "sender_type", "idempotency_key"},
+    "list_invoices": {"customer_id", "ticket_id", "status", "product_name", "limit", "offset"},
+    "get_invoice_details": {"invoice_id"},
     "issue_refund": {"invoice_id", "amount", "reason", "idempotency_key", "approval_token"},
+    "search_customers": {"query", "limit", "offset"},
+    "get_customer_profile": {"customer_id"},
 }
 # Implementation extensions present in the shipped MCP server.
 EXTENSION_ARGUMENTS: dict[str, set[str]] = {
-    "search_tickets": {"priority", "category", "offset"},
+    "search_tickets": {
+        "priority",
+        "category",
+        "offset",
+        "customer_id",
+        "assigned_to_me",
+        "assigned_agent_id",
+        "unassigned_only",
+        "channel",
+        "product_name",
+        "created_after",
+        "created_before",
+    },
     "create_ticket": {"subject", "channel", "product_name", "invoice_id"},
     "update_ticket_status": {"resolution"},
 }
@@ -64,7 +105,9 @@ FORBIDDEN_MODEL_VISIBLE_FIELDS = frozenset(
 
 VALID_ARGUMENTS = [
     ("get_ticket_details", {"ticket_id": "769a2504-7c6c-5950-88f9-6382cfeafd12"}),
-    ("search_tickets", {"query": "invoice", "status": "open", "limit": 10}),
+    ("search_tickets", {"query": "invoice", "status": "open", "limit": 10, "channel": "web"}),
+    ("get_assigned_tickets", {"unassigned_only": True, "status": "open", "limit": 5}),
+    ("get_ticket_summary", {"days": 30, "category": "billing", "assigned_to_me": True}),
     (
         "create_ticket",
         {
@@ -79,12 +122,15 @@ VALID_ARGUMENTS = [
         "update_ticket_status",
         {"ticket_id": "TCK-1", "status": "resolved", "idempotency_key": "job-1:st-1"},
     ),
+    ("get_ticket_messages", {"ticket_id": "TCK-1", "limit": 20, "offset": 0}),
     ("get_internal_notes", {"ticket_id": "TCK-1", "limit": 20, "offset": 0}),
     ("add_internal_note", {"ticket_id": "TCK-1", "note": "Verified with billing team"}),
     (
         "add_ticket_message",
         {"ticket_id": "TCK-1", "body": "Working on this.", "sender_type": "ai_agent"},
     ),
+    ("list_invoices", {"status": "paid", "limit": 10, "offset": 0}),
+    ("get_invoice_details", {"invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"}),
     (
         "issue_refund",
         {
@@ -94,6 +140,8 @@ VALID_ARGUMENTS = [
             "idempotency_key": "idem-12345678",
         },
     ),
+    ("search_customers", {"query": "Charlie", "limit": 10, "offset": 0}),
+    ("get_customer_profile", {"customer_id": "ccccccc2-2222-2222-2222-222222222222"}),
 ]
 
 INVALID_ARGUMENTS = [
@@ -103,9 +151,17 @@ INVALID_ARGUMENTS = [
     ("get_ticket_details", {"ticket_id": "TCK-1", "unexpected_field": 1}),
     ("get_ticket_details", {"ticket_id": True}),
     ("search_tickets", {"query": "invoice", "priority": "critical"}),
+    ("search_tickets", {"channel": "carrier_pigeon"}),
     ("search_tickets", {"limit": "ten"}),
+    ("get_assigned_tickets", {"status": "invalid"}),
+    ("get_ticket_summary", {"days": "thirty"}),
+    ("get_ticket_messages", {}),
     ("create_ticket", {"title": "Login issue", "category": 5}),
+    ("list_invoices", {"status": "canceled"}),
+    ("get_invoice_details", {}),
     ("issue_refund", {"invoice_id": "inv-1"}),
+    ("search_customers", {"limit": "ten"}),
+    ("get_customer_profile", {"customer_id": 123}),
     ("delete_everything", {}),
 ]
 
@@ -114,12 +170,19 @@ def test_tool_names_match_the_shared_contract() -> None:
     assert CANONICAL_TOOL_NAMES == (
         "get_ticket_details",
         "search_tickets",
+        "get_assigned_tickets",
+        "get_ticket_summary",
         "create_ticket",
         "update_ticket_status",
+        "get_ticket_messages",
         "get_internal_notes",
         "add_internal_note",
         "add_ticket_message",
+        "list_invoices",
+        "get_invoice_details",
         "issue_refund",
+        "search_customers",
+        "get_customer_profile",
     )
 
 

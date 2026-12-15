@@ -235,19 +235,24 @@ def test_unexpected_success_shape_has_neutral_summary(payload: object) -> None:
 
 
 @pytest.mark.asyncio
-async def test_triage_can_invoke_all_seven_permitted_tools():
-    """Triage specialist can invoke all 7 permitted tools via ProductionMCPClient."""
+async def test_triage_can_invoke_all_permitted_tools():
+    """Triage specialist can invoke all 12 permitted tools via ProductionMCPClient."""
     triage_calls = [
         ("get_ticket_details", {"ticket_id": "TCK-1001"}),
-        ("search_tickets", {"query": "billing"}),
+        ("search_tickets", {"query": "billing", "channel": "web"}),
+        ("get_assigned_tickets", {"unassigned_only": False}),
+        ("get_ticket_summary", {"days": 30}),
         ("create_ticket", {"title": "New issue", "description": "Details of the issue"}),
         ("update_ticket_status", {"ticket_id": "TCK-1001", "status": "resolved"}),
+        ("get_ticket_messages", {"ticket_id": "TCK-1001"}),
         ("add_internal_note", {"ticket_id": "TCK-1001", "note": "Internal note"}),
         ("get_internal_notes", {"ticket_id": "TCK-1001"}),
         (
             "add_ticket_message",
             {"ticket_id": "TCK-1001", "body": "Customer update", "sender_type": "ai_agent"},
         ),
+        ("search_customers", {"query": "Charlie"}),
+        ("get_customer_profile", {"customer_id": "ccccccc2-2222-2222-2222-222222222222"}),
     ]
     assert SPECIALIST_TOOL_ALLOWLISTS["triage"] == {name for name, _ in triage_calls}
 
@@ -263,13 +268,15 @@ async def test_triage_can_invoke_all_seven_permitted_tools():
                 assert "Sensitive payload details" not in res.summary
                 assert "customer_id" not in res.summary
                 assert "description" not in res.summary
+            if tool_name in {"get_ticket_summary", "search_customers", "get_customer_profile"}:
+                assert "11111111-1111-1111-1111-111111111111" not in res.summary
 
-    assert len(recording.calls) == 7
+    assert len(recording.calls) == len(triage_calls)
 
 
 @pytest.mark.asyncio
 async def test_triage_cannot_invoke_issue_refund():
-    """Triage specialist is blocked in code from invoking issue_refund."""
+    """Triage specialist is blocked in code from invoking billing tools."""
     recording = RecordingMockClient()
     async with ProductionMCPClient(client=recording) as mcp_client:
         gen = StubGenerator(
@@ -286,16 +293,50 @@ async def test_triage_cannot_invoke_issue_refund():
         dispatcher = SpecialistTaskDispatcher(triage=gen, mcp_client=mcp_client)
         res = await dispatcher.execute(_make_request("t_1", "triage"))
 
+        gen_inv = StubGenerator({"tool_name": "list_invoices", "arguments": {}})
+        dispatcher_inv = SpecialistTaskDispatcher(triage=gen_inv, mcp_client=mcp_client)
+        res_inv = await dispatcher_inv.execute(_make_request("t_2", "triage"))
+
     assert res.status == "failed"
     assert res.safe_error_code == "FORBIDDEN"
+    assert res_inv.status == "failed"
+    assert res_inv.safe_error_code == "FORBIDDEN"
     assert len(recording.calls) == 0
 
 
 @pytest.mark.asyncio
-async def test_billing_can_invoke_issue_refund_and_not_triage_tools():
-    """Billing can invoke issue_refund (<= $100) and cannot invoke Triage tools."""
+async def test_billing_can_invoke_billing_tools_and_not_triage_tools():
+    """Billing can invoke list_invoices, get_invoice_details, and issue_refund, not Triage tools."""
+    assert SPECIALIST_TOOL_ALLOWLISTS["billing"] == {
+        "list_invoices",
+        "get_invoice_details",
+        "issue_refund",
+    }
     recording = RecordingMockClient()
     async with ProductionMCPClient(client=recording) as mcp_client:
+        billing_list = StubGenerator(
+            {"tool_name": "list_invoices", "arguments": {"status": "paid"}}
+        )
+        res_list = await SpecialistTaskDispatcher(
+            billing=billing_list, mcp_client=mcp_client
+        ).execute(_make_request("b_0", "billing"))
+        assert res_list.status == "succeeded"
+        assert res_list.evidence[0].source_type == "invoice"
+        assert "11111111-1111-1111-1111-111111111111" not in res_list.summary
+
+        billing_det = StubGenerator(
+            {
+                "tool_name": "get_invoice_details",
+                "arguments": {"invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"},
+            }
+        )
+        res_det = await SpecialistTaskDispatcher(
+            billing=billing_det, mcp_client=mcp_client
+        ).execute(_make_request("b_det", "billing"))
+        assert res_det.status == "succeeded"
+        assert res_det.evidence[0].source_type == "invoice"
+        assert "refund_eligible=yes" in res_det.summary
+
         billing_ok = StubGenerator(
             {
                 "tool_name": "issue_refund",
@@ -313,13 +354,35 @@ async def test_billing_can_invoke_issue_refund_and_not_triage_tools():
         assert res_ok.evidence[0].source_type == "invoice"
         assert res_ok.evidence[0].identifier == "inv-101"
 
-        billing_bad = StubGenerator(
-            {"tool_name": "get_ticket_details", "arguments": {"ticket_id": "TCK-1"}}
-        )
-        dispatcher_bad = SpecialistTaskDispatcher(billing=billing_bad, mcp_client=mcp_client)
-        res_bad = await dispatcher_bad.execute(_make_request("b_2", "billing"))
-        assert res_bad.status == "failed"
-        assert res_bad.safe_error_code == "FORBIDDEN"
+        for bad_tool, bad_args in (
+            ("get_ticket_details", {"ticket_id": "TCK-1"}),
+            ("get_customer_profile", {}),
+        ):
+            billing_bad = StubGenerator({"tool_name": bad_tool, "arguments": bad_args})
+            dispatcher_bad = SpecialistTaskDispatcher(billing=billing_bad, mcp_client=mcp_client)
+            res_bad = await dispatcher_bad.execute(_make_request("b_2", "billing"))
+            assert res_bad.status == "failed"
+            assert res_bad.safe_error_code == "FORBIDDEN"
+
+
+def test_new_read_tools_summary_and_evidence_formatting() -> None:
+    """Verify safe formatting & empty handling for newly added read tools."""
+    assert _format_mcp_success_summary("list_invoices", []) == "No matching invoices were found."
+    assert (
+        _format_mcp_success_summary("get_ticket_messages", [])
+        == "No public messages were found for the requested ticket."
+    )
+    assert (
+        _format_mcp_success_summary("search_customers", [])
+        == "No matching customers were found."
+    )
+    assert (
+        _format_mcp_success_summary("get_assigned_tickets", [])
+        == "No assigned tickets were found."
+    )
+    assert "without recognized result details" in _format_mcp_success_summary(
+        "get_ticket_summary", {"unexpected": True}
+    )
 
 
 @pytest.mark.asyncio

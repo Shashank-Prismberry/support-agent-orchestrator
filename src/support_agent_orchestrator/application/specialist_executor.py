@@ -55,14 +55,19 @@ SPECIALIST_TOOL_ALLOWLISTS: Final[dict[SpecialistName, frozenset[str]]] = {
         {
             "get_ticket_details",
             "search_tickets",
+            "get_assigned_tickets",
+            "get_ticket_summary",
             "create_ticket",
             "update_ticket_status",
+            "get_ticket_messages",
             "get_internal_notes",
             "add_internal_note",
             "add_ticket_message",
+            "search_customers",
+            "get_customer_profile",
         }
     ),
-    "billing": frozenset({"issue_refund"}),
+    "billing": frozenset({"list_invoices", "get_invoice_details", "issue_refund"}),
     "knowledge": frozenset(),
 }
 
@@ -330,6 +335,13 @@ def _normalize_search_tickets_payload(data: Any) -> tuple[list[Mapping[str, Any]
     raise ValueError("search_tickets payload must be a list or mapping")
 
 
+def _normalize_list_mapping_payload(tool_name: str, data: Any) -> list[Mapping[str, Any]]:
+    """Validate that a list-returning MCP tool returned a list of mapping items."""
+    if not isinstance(data, list) or not all(isinstance(item, Mapping) for item in data):
+        raise ValueError(f"{tool_name} payload must be a list of mapping items")
+    return list(data)
+
+
 def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
     """Build EvidenceRef items strictly from actual MCP tool output."""
     if tool_name == "get_internal_notes" and isinstance(data, list):
@@ -348,7 +360,27 @@ def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
                     )
         return tuple(refs)
 
-    if tool_name == "search_tickets":
+    if tool_name == "get_ticket_messages" and isinstance(data, list):
+        refs = []
+        for item in data[:5]:
+            if isinstance(item, Mapping):
+                mid = str(item.get("id") or "").strip()
+                tid = str(item.get("ticket_id") or "").strip()
+                sender = str(item.get("sender_type") or "participant").strip()
+                if tid or mid:
+                    refs.append(
+                        EvidenceRef(
+                            source_type="ticket",
+                            identifier=tid or mid,
+                            summary=(
+                                f"Public {sender} message {mid or 'entry'} on ticket "
+                                f"{tid or 'unknown'}."
+                            )[:500],
+                        )
+                    )
+        return tuple(refs)
+
+    if tool_name in {"search_tickets", "get_assigned_tickets"}:
         try:
             tickets, _ = _normalize_search_tickets_payload(data)
         except ValueError:
@@ -367,6 +399,48 @@ def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
                 )
         return tuple(refs)
 
+    if tool_name == "list_invoices" and isinstance(data, list):
+        refs = []
+        for item in data[:5]:
+            if isinstance(item, Mapping):
+                inv_id = str(item.get("id") or item.get("invoice_id") or "").strip()
+                if inv_id:
+                    product = str(item.get("product_name") or "Billing item").strip()
+                    status = str(item.get("status") or "unknown").strip()
+                    amount = str(item.get("amount") or "").strip()
+                    currency = str(item.get("currency") or "USD").strip()
+                    remaining = str(item.get("remaining_balance") or "").strip()
+                    summary = f"Invoice {inv_id}: {product} ({status}"
+                    if amount:
+                        summary += f", {amount} {currency}"
+                    if remaining:
+                        summary += f", remaining {remaining}"
+                    summary += ")."
+                    refs.append(
+                        EvidenceRef(
+                            source_type="invoice",
+                            identifier=inv_id,
+                            summary=summary[:500],
+                        )
+                    )
+        return tuple(refs)
+
+    if tool_name == "search_customers" and isinstance(data, list):
+        refs = []
+        for item in data[:5]:
+            if isinstance(item, Mapping):
+                cid = str(item.get("id") or item.get("customer_id") or "").strip()
+                if cid:
+                    full_name = str(item.get("full_name") or "Customer").strip()
+                    refs.append(
+                        EvidenceRef(
+                            source_type="system",
+                            identifier=cid,
+                            summary=f"Customer {cid}: {full_name}."[:500],
+                        )
+                    )
+        return tuple(refs)
+
     if not isinstance(data, Mapping):
         return ()
 
@@ -381,6 +455,55 @@ def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
                 source_type="invoice",
                 identifier=inv_id,
                 summary=f"Refund {status} for invoice {inv_id} (amount: {amount}).",
+            ),
+        )
+
+    if tool_name == "get_invoice_details":
+        inv_id = str(data.get("id") or data.get("invoice_id") or "").strip()
+        if not inv_id:
+            return ()
+        status = str(data.get("status") or "unknown").strip()
+        product = str(data.get("product_name") or "Billing item").strip()
+        amount = str(data.get("amount") or "").strip()
+        currency = str(data.get("currency") or "USD").strip()
+        remaining = str(data.get("remaining_balance") or "").strip()
+        summary = f"Invoice {inv_id} ({product}) is {status}"
+        if amount:
+            summary += f", amount {amount} {currency}"
+        if remaining:
+            summary += f", remaining {remaining}"
+        return (
+            EvidenceRef(
+                source_type="invoice",
+                identifier=inv_id,
+                summary=f"{summary}."[:500],
+            ),
+        )
+
+    if tool_name == "get_customer_profile":
+        cid = str(data.get("id") or data.get("customer_id") or "").strip()
+        if not cid:
+            return ()
+        full_name = str(data.get("full_name") or "Customer").strip()
+        return (
+            EvidenceRef(
+                source_type="system",
+                identifier=cid,
+                summary=f"Customer profile {cid}: {full_name}."[:500],
+            ),
+        )
+
+    if tool_name == "get_ticket_summary":
+        if "total_tickets" not in data:
+            return ()
+        org_ident = str(data.get("org_id") or "org-summary").strip()
+        total = int(data.get("total_tickets") or 0)
+        unassigned = int(data.get("unassigned_count") or 0)
+        return (
+            EvidenceRef(
+                source_type="system",
+                identifier=org_ident,
+                summary=f"Queue summary: {total} total tickets ({unassigned} unassigned)."[:500],
             ),
         )
 
@@ -404,32 +527,189 @@ def _format_mcp_success_summary(tool_name: str, data: Any) -> str:
             return "No internal notes were found for the requested ticket."
         return f"Retrieved {count} internal note{'s' if count != 1 else ''} for the ticket."
 
-    if tool_name == "search_tickets":
+    if tool_name == "get_ticket_messages":
+        if not isinstance(data, list):
+            return "The ticket messages operation completed without recognized result details."
+        count = len(data)
+        if count == 0:
+            return "No public messages were found for the requested ticket."
+        turns: list[str] = []
+        for item in data[:5]:
+            if isinstance(item, Mapping):
+                sender = str(item.get("sender_type") or "participant").strip()
+                body = " ".join(str(item.get("body") or "").split())[:120]
+                if body:
+                    turns.append(f"[{sender}] {body}")
+        prefix = f"Retrieved {count} public message{'s' if count != 1 else ''}"
+        if turns:
+            prefix += ": " + "; ".join(turns)
+        return prefix[:MAX_SUMMARY_OUTPUT_LENGTH]
+
+    if tool_name in {"search_tickets", "get_assigned_tickets"}:
+        noun = "assigned" if tool_name == "get_assigned_tickets" else "matching"
         try:
             tickets, count = _normalize_search_tickets_payload(data)
         except ValueError:
-            return "The ticket search completed without recognized result details."
+            return f"The {tool_name} operation completed without recognized result details."
         if count == 0:
-            return "No matching tickets were found."
+            return f"No {noun} tickets were found."
         summaries: list[str] = []
-        for item in tickets[:3]:
+        limit_items = 5 if tool_name == "get_assigned_tickets" else 3
+        for item in tickets[:limit_items]:
             ticket_id = str(item.get("ticket_id") or item.get("id") or "").strip()
             status = str(item.get("status") or "").strip()
+            priority = str(item.get("priority") or "").strip()
             title = str(item.get("title") or item.get("subject") or "").strip()
             if ticket_id:
                 description = f"Ticket {ticket_id}"
                 if status:
                     description += f" is {status}"
+                if tool_name == "get_assigned_tickets" and priority:
+                    description += f" ({priority})"
                 if title:
                     description += f": {title}"
                 summaries.append(description)
-        prefix = f"Found {count} matching ticket" + ("s" if count != 1 else "")
+        prefix = f"Found {count} {noun} ticket" + ("s" if count != 1 else "")
+        if summaries:
+            prefix += ". " + "; ".join(summaries)
+        return prefix[:MAX_SUMMARY_OUTPUT_LENGTH]
+
+    if tool_name == "list_invoices":
+        if not isinstance(data, list):
+            return "The invoice search completed without recognized result details."
+        count = len(data)
+        if count == 0:
+            return "No matching invoices were found."
+        summaries = []
+        for item in data[:5]:
+            if isinstance(item, Mapping):
+                inv_id = str(item.get("id") or item.get("invoice_id") or "").strip()
+                product = str(item.get("product_name") or "").strip()
+                status = str(item.get("status") or "").strip()
+                amount = str(item.get("amount") or "").strip()
+                currency = str(item.get("currency") or "USD").strip()
+                remaining = str(item.get("remaining_balance") or "").strip()
+                if inv_id:
+                    desc = f"Invoice {inv_id}"
+                    if product:
+                        desc += f" ({product})"
+                    if status:
+                        desc += f" is {status}"
+                    if amount:
+                        desc += f", amount {amount} {currency}"
+                    if remaining:
+                        desc += f", remaining {remaining}"
+                    summaries.append(desc)
+        prefix = f"Found {count} invoice" + ("s" if count != 1 else "")
+        if summaries:
+            prefix += ". " + "; ".join(summaries)
+        return prefix[:MAX_SUMMARY_OUTPUT_LENGTH]
+
+    if tool_name == "search_customers":
+        if not isinstance(data, list):
+            return "The customer search completed without recognized result details."
+        count = len(data)
+        if count == 0:
+            return "No matching customers were found."
+        summaries = []
+        for item in data[:5]:
+            if isinstance(item, Mapping):
+                cid = str(item.get("id") or item.get("customer_id") or "").strip()
+                full_name = str(item.get("full_name") or "").strip()
+                email = str(item.get("email") or "").strip()
+                if cid:
+                    desc = f"Customer {cid}"
+                    if full_name:
+                        desc += f": {full_name}"
+                    if email:
+                        desc += f" ({email})"
+                    summaries.append(desc)
+        prefix = f"Found {count} matching customer" + ("s" if count != 1 else "")
         if summaries:
             prefix += ". " + "; ".join(summaries)
         return prefix[:MAX_SUMMARY_OUTPUT_LENGTH]
 
     if not isinstance(data, Mapping):
         return f"The {tool_name} operation completed without recognized result details."
+
+    if tool_name == "get_invoice_details":
+        inv_id = str(data.get("id") or data.get("invoice_id") or "").strip()
+        status = str(data.get("status") or "").strip()
+        amount = str(data.get("amount") or "").strip()
+        if not inv_id and not status and not amount:
+            return "The invoice operation completed without recognized result details."
+        product = str(data.get("product_name") or "").strip()
+        currency = str(data.get("currency") or "USD").strip()
+        refunded = str(data.get("refunded_amount") or "").strip()
+        remaining = str(data.get("remaining_balance") or "").strip()
+        eligible = data.get("refund_eligible")
+        summary = f"Invoice {inv_id}" if inv_id else "Invoice"
+        if product:
+            summary += f" ({product})"
+        if status:
+            summary += f" is {status}"
+        if amount:
+            summary += f": amount {amount} {currency}"
+        if refunded:
+            summary += f", refunded {refunded} {currency}"
+        if remaining:
+            summary += f", remaining {remaining} {currency}"
+        if isinstance(eligible, bool):
+            summary += f", refund_eligible={'yes' if eligible else 'no'}"
+        return f"{summary}."[:MAX_SUMMARY_OUTPUT_LENGTH]
+
+    if tool_name == "get_customer_profile":
+        cid = str(data.get("id") or data.get("customer_id") or "").strip()
+        full_name = str(data.get("full_name") or "").strip()
+        email = str(data.get("email") or "").strip()
+        phone = str(data.get("phone") or "").strip()
+        if not cid and not full_name and not email:
+            return "The customer profile operation completed without recognized result details."
+        summary = f"Customer {cid}" if cid else "Customer profile"
+        if full_name:
+            summary += f": {full_name}"
+        details_parts: list[str] = []
+        if email:
+            details_parts.append(f"email {email}")
+        if phone:
+            details_parts.append(f"phone {phone}")
+        metadata = data.get("metadata")
+        if isinstance(metadata, Mapping) and metadata.get("tier"):
+            details_parts.append(f"tier {metadata['tier']}")
+        if details_parts:
+            summary += f" ({', '.join(details_parts)})"
+        return f"{summary}."[:MAX_SUMMARY_OUTPUT_LENGTH]
+
+    if tool_name == "get_ticket_summary":
+        if "total_tickets" not in data:
+            return "The ticket summary operation completed without recognized result details."
+        total = int(data.get("total_tickets") or 0)
+        unassigned = int(data.get("unassigned_count") or 0)
+        parts = [f"Queue summary: {total} total tickets, {unassigned} unassigned"]
+        by_status = data.get("by_status")
+        if isinstance(by_status, Mapping) and by_status:
+            parts.append(
+                "status={"
+                + ", ".join(f"{k}: {v}" for k, v in by_status.items())
+                + "}"
+            )
+        by_priority = data.get("by_priority")
+        if isinstance(by_priority, Mapping) and by_priority:
+            parts.append(
+                "priority={"
+                + ", ".join(f"{k}: {v}" for k, v in by_priority.items())
+                + "}"
+            )
+        avg_csat = data.get("avg_csat_rating")
+        avg_first = data.get("avg_first_response_minutes")
+        avg_res = data.get("avg_resolution_minutes")
+        if avg_csat is not None:
+            parts.append(f"avg CSAT {avg_csat}")
+        if avg_first is not None:
+            parts.append(f"avg first response {avg_first}m")
+        if avg_res is not None:
+            parts.append(f"avg resolution {avg_res}m")
+        return "; ".join(parts)[:MAX_SUMMARY_OUTPUT_LENGTH]
 
     if tool_name == "get_ticket_details":
         ticket_id = str(data.get("ticket_id") or data.get("id") or "").strip()
@@ -923,11 +1203,23 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
             )
 
         data = getattr(mcp_result, "data", None)
-        if tool_name == "search_tickets":
+        if tool_name in {"search_tickets", "get_assigned_tickets"}:
             try:
                 _normalize_search_tickets_payload(data)
             except ValueError:
-                logger.warning("Malformed MCP payload returned for search_tickets")
+                logger.warning("Malformed MCP payload returned for %s", tool_name)
+                return TaskResult(
+                    task_id=request.task_id,
+                    status="failed",
+                    summary=format_safe_error_message(PROVIDER_FAILURE_CODE),
+                    safe_error_code=PROVIDER_FAILURE_CODE,
+                    evidence=(),
+                )
+        elif tool_name in {"get_ticket_messages", "list_invoices", "search_customers"}:
+            try:
+                _normalize_list_mapping_payload(tool_name, data)
+            except ValueError:
+                logger.warning("Malformed MCP payload returned for %s", tool_name)
                 return TaskResult(
                     task_id=request.task_id,
                     status="failed",

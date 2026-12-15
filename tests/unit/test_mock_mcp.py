@@ -31,7 +31,7 @@ async def test_tool_discovery():
     tools = await client.list_tools()
 
     business_tools = [t for t in tools if t.name in CANONICAL_TOOL_NAMES]
-    assert len(business_tools) == 8
+    assert len(business_tools) == len(CANONICAL_TOOL_NAMES)
     discovered_names = {tool.name for tool in business_tools}
     assert discovered_names == set(CANONICAL_TOOL_NAMES)
 
@@ -146,6 +146,56 @@ async def test_successful_invocations():
     assert res.structured_content["success"] is True
     assert res.structured_content["data"]["amount"] == 49.99
     assert res.structured_content["data"]["status"] == "processed"
+
+    # 7. get_assigned_tickets & expanded search_tickets
+    res = await client.call_tool(
+        "get_assigned_tickets",
+        {"unassigned_only": True, "status": "open", "limit": 5},
+        meta=auth,
+    )
+    assert not res.is_error
+    assert res.structured_content["success"] is True
+    assert isinstance(res.structured_content["data"], list)
+
+    res = await client.call_tool(
+        "search_tickets",
+        {"channel": "chat", "product_name": "Copilot"},
+        meta=auth,
+    )
+    assert not res.is_error
+    assert res.structured_content["data"]["tickets"][0]["channel"] == "chat"
+
+    # 8. get_ticket_summary
+    res = await client.call_tool("get_ticket_summary", {"days": 30}, meta=auth)
+    assert not res.is_error
+    assert res.structured_content["data"]["total_tickets"] == 12
+
+    # 9. get_ticket_messages
+    res = await client.call_tool("get_ticket_messages", {"ticket_id": "TCK-1001"}, meta=auth)
+    assert not res.is_error
+    assert len(res.structured_content["data"]) == 1
+
+    # 10. list_invoices & get_invoice_details
+    res = await client.call_tool("list_invoices", {"status": "paid"}, meta=auth)
+    assert not res.is_error
+    assert len(res.structured_content["data"]) == 1
+
+    res = await client.call_tool(
+        "get_invoice_details",
+        {"invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f"},
+        meta=auth,
+    )
+    assert not res.is_error
+    assert res.structured_content["data"]["refund_eligible"] is True
+
+    # 11. search_customers & get_customer_profile
+    res = await client.call_tool("search_customers", {"query": "Charlie"}, meta=auth)
+    assert not res.is_error
+    assert len(res.structured_content["data"]) == 1
+
+    res = await client.call_tool("get_customer_profile", {}, meta=auth)
+    assert not res.is_error
+    assert res.structured_content["data"]["full_name"] == "Charlie Lean"
 
 
 async def test_tool_argument_validation():
@@ -524,7 +574,39 @@ async def test_live_mcp_schema_parity():
 
     expected_arg_names = {
         "get_ticket_details": {"ticket_id"},
-        "search_tickets": {"query", "status", "priority", "category", "limit", "offset"},
+        "search_tickets": {
+            "query",
+            "status",
+            "priority",
+            "category",
+            "limit",
+            "offset",
+            "customer_id",
+            "assigned_to_me",
+            "assigned_agent_id",
+            "unassigned_only",
+            "channel",
+            "product_name",
+            "created_after",
+            "created_before",
+        },
+        "get_assigned_tickets": {
+            "agent_id",
+            "unassigned_only",
+            "status",
+            "priority",
+            "category",
+            "limit",
+            "offset",
+        },
+        "get_ticket_summary": {
+            "days",
+            "category",
+            "priority",
+            "channel",
+            "assigned_to_me",
+            "assigned_agent_id",
+        },
         "create_ticket": {
             "title",
             "subject",
@@ -538,9 +620,12 @@ async def test_live_mcp_schema_parity():
             "idempotency_key",
         },
         "update_ticket_status": {"ticket_id", "status", "resolution", "idempotency_key"},
+        "get_ticket_messages": {"ticket_id", "limit", "offset"},
         "get_internal_notes": {"ticket_id", "limit", "offset"},
         "add_internal_note": {"ticket_id", "note", "idempotency_key"},
         "add_ticket_message": {"ticket_id", "body", "sender_type", "idempotency_key"},
+        "list_invoices": {"customer_id", "ticket_id", "status", "product_name", "limit", "offset"},
+        "get_invoice_details": {"invoice_id"},
         "issue_refund": {
             "invoice_id",
             "amount",
@@ -548,16 +633,25 @@ async def test_live_mcp_schema_parity():
             "idempotency_key",
             "approval_token",
         },
+        "search_customers": {"query", "limit", "offset"},
+        "get_customer_profile": {"customer_id"},
     }
     expected_required = {
         "get_ticket_details": ["ticket_id"],
         "search_tickets": [],
+        "get_assigned_tickets": [],
+        "get_ticket_summary": [],
         "create_ticket": [],
         "update_ticket_status": ["ticket_id", "status"],
+        "get_ticket_messages": ["ticket_id"],
         "get_internal_notes": ["ticket_id"],
         "add_internal_note": ["ticket_id", "note"],
         "add_ticket_message": ["ticket_id", "body"],
+        "list_invoices": [],
+        "get_invoice_details": ["invoice_id"],
         "issue_refund": ["invoice_id", "amount", "reason", "idempotency_key"],
+        "search_customers": [],
+        "get_customer_profile": [],
     }
 
     assert set(tools.keys()) == set(expected_arg_names.keys())
@@ -573,6 +667,7 @@ async def test_live_mcp_schema_parity():
     for tid_tool in (
         "get_ticket_details",
         "update_ticket_status",
+        "get_ticket_messages",
         "get_internal_notes",
         "add_internal_note",
         "add_ticket_message",
