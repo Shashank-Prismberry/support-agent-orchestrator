@@ -1,8 +1,9 @@
 """Domain contracts and state machine for Deep DAG workflow execution."""
 
+import json
 from collections.abc import Mapping
 from types import MappingProxyType
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     BaseModel,
@@ -16,7 +17,7 @@ from pydantic import (
 from support_agent_orchestrator.domain.planning import TaskId, ValidatedPlan
 
 NonterminalTaskStatus = Literal["pending", "ready", "running"]
-TerminalTaskStatus = Literal["succeeded", "failed", "blocked", "cancelled"]
+TerminalTaskStatus = Literal["succeeded", "failed", "blocked", "cancelled", "skipped"]
 TaskExecutionStatus = Literal[
     "pending",
     "ready",
@@ -25,11 +26,12 @@ TaskExecutionStatus = Literal[
     "failed",
     "blocked",
     "cancelled",
+    "skipped",
 ]
 
 NONTERMINAL_STATUSES: frozenset[TaskExecutionStatus] = frozenset({"pending", "ready", "running"})
 TERMINAL_STATUSES: frozenset[TaskExecutionStatus] = frozenset(
-    {"succeeded", "failed", "blocked", "cancelled"}
+    {"succeeded", "failed", "blocked", "cancelled", "skipped"}
 )
 
 ALLOWED_TRANSITIONS: frozenset[tuple[TaskExecutionStatus, TaskExecutionStatus]] = frozenset(
@@ -37,9 +39,11 @@ ALLOWED_TRANSITIONS: frozenset[tuple[TaskExecutionStatus, TaskExecutionStatus]] 
         ("pending", "ready"),
         ("pending", "blocked"),
         ("pending", "cancelled"),
+        ("pending", "skipped"),
         ("ready", "running"),
         ("ready", "blocked"),
         ("ready", "cancelled"),
+        ("ready", "skipped"),
         ("running", "succeeded"),
         ("running", "failed"),
         ("running", "cancelled"),
@@ -84,6 +88,71 @@ class EvidenceRef(_ExecutionModel):
     summary: EvidenceSummary
 
 
+MAX_STRUCTURED_OUTPUT_ITEMS = 10
+MAX_STRUCTURED_OUTPUT_CHARACTERS = 4000
+_FORBIDDEN_STRUCTURED_OUTPUT_KEYS: frozenset[str] = frozenset(
+    {
+        "approval_token",
+        "auth_token",
+        "authorization",
+        "internal_service_key",
+        "jwt",
+        "jwt_token",
+        "password",
+        "secret",
+        "session_token",
+        "x_internal_service_key",
+    }
+)
+
+
+def _coerce_structured_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    raise ValueError(
+        f"Structured output values must be JSON scalars (str, int, float, bool, null), "
+        f"got {type(value).__name__}"
+    )
+
+
+def _sanitize_structured_records(value: object) -> tuple[dict[str, Any], ...]:
+    if value is None:
+        return ()
+    if isinstance(value, list):
+        items = tuple(value)
+    elif isinstance(value, tuple):
+        items = value
+    else:
+        raise ValueError("structured_outputs must be a sequence of mappings")
+
+    if len(items) > MAX_STRUCTURED_OUTPUT_ITEMS:
+        raise ValueError(
+            f"structured_outputs cannot exceed {MAX_STRUCTURED_OUTPUT_ITEMS} items"
+        )
+
+    cleaned: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError("Each structured_outputs entry must be a mapping")
+        record: dict[str, Any] = {}
+        for raw_key, raw_val in item.items():
+            key = str(raw_key).strip()
+            if not key:
+                raise ValueError("Structured output keys must be non-empty strings")
+            if key.lower() in _FORBIDDEN_STRUCTURED_OUTPUT_KEYS:
+                raise ValueError(f"Sensitive key '{key}' is not allowed in structured_outputs")
+            record[key] = _coerce_structured_value(raw_val)
+        cleaned.append(record)
+
+    serialized_len = len(json.dumps(cleaned, separators=(",", ":"), sort_keys=True))
+    if serialized_len > MAX_STRUCTURED_OUTPUT_CHARACTERS:
+        raise ValueError(
+            f"structured_outputs serialized size ({serialized_len}) exceeds "
+            f"maximum {MAX_STRUCTURED_OUTPUT_CHARACTERS} characters"
+        )
+    return tuple(cleaned)
+
+
 class TaskResult(_ExecutionModel):
     """Immutable outcome produced by executing one planned task."""
 
@@ -91,8 +160,17 @@ class TaskResult(_ExecutionModel):
     status: TerminalTaskStatus
     summary: TaskSummary = ""
     evidence: tuple[EvidenceRef, ...] = Field(default=(), max_length=10)
+    structured_outputs: tuple[dict[str, Any], ...] = Field(
+        default=(), max_length=MAX_STRUCTURED_OUTPUT_ITEMS
+    )
+    is_empty_result: bool = False
     safe_error_code: SafeErrorCode | None = None
     blocked_by: tuple[TaskId, ...] = Field(default=(), max_length=10)
+
+    @field_validator("structured_outputs", mode="before")
+    @classmethod
+    def _validate_structured_outputs(cls, value: object) -> tuple[dict[str, Any], ...]:
+        return _sanitize_structured_records(value)
 
     @model_validator(mode="after")
     def validate_status_consistency(self) -> "TaskResult":
@@ -122,6 +200,15 @@ class TaskResult(_ExecutionModel):
         elif self.status == "cancelled":
             if self.blocked_by:
                 raise ValueError("A cancelled task result cannot specify blocked_by dependencies")
+        elif self.status == "skipped":
+            if self.safe_error_code is not None:
+                raise ValueError("A skipped task result cannot contain an error code")
+            if self.blocked_by:
+                raise ValueError("A skipped task result cannot specify blocked_by dependencies")
+            if self.structured_outputs:
+                raise ValueError("A skipped task result cannot contain structured_outputs")
+            if self.is_empty_result:
+                raise ValueError("A skipped task result cannot be marked as is_empty_result")
 
         return self
 

@@ -1,5 +1,6 @@
 """Strict domain contracts for proposing and validating Deep request plans."""
 
+import math
 import re
 from typing import TYPE_CHECKING, Annotated, Literal
 
@@ -65,6 +66,12 @@ ClarificationQuestion = Annotated[
     str,
     StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=500),
 ]
+ConditionKind = Literal["non_empty_output", "field_equals", "field_not_equals", "refund_eligible"]
+ConditionFieldName = Annotated[
+    str,
+    StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=64),
+]
+ConditionScalar = bool | int | float | str
 
 
 class _PlanningModel(BaseModel):
@@ -78,6 +85,33 @@ class _PlanningModel(BaseModel):
     )
 
 
+class TaskCondition(_PlanningModel):
+    """Bounded, deterministic execution condition evaluated against a declared dependency."""
+
+    source_task_id: TaskId
+    kind: ConditionKind
+    field_name: ConditionFieldName | None = None
+    expected_value: ConditionScalar | None = None
+
+    @model_validator(mode="after")
+    def validate_condition_fields(self) -> "TaskCondition":
+        if self.kind in ("field_equals", "field_not_equals"):
+            if self.field_name is None:
+                raise ValueError(f"Condition kind '{self.kind}' requires 'field_name'")
+            if self.expected_value is None:
+                raise ValueError(f"Condition kind '{self.kind}' requires 'expected_value'")
+            if isinstance(self.expected_value, float) and (
+                math.isnan(self.expected_value) or math.isinf(self.expected_value)
+            ):
+                raise ValueError("expected_value must be finite")
+        else:
+            if self.field_name is not None or self.expected_value is not None:
+                raise ValueError(
+                    f"Condition kind '{self.kind}' does not accept field_name or expected_value"
+                )
+        return self
+
+
 class PlannedTask(_PlanningModel):
     """A bounded objective assigned to one known specialist."""
 
@@ -86,6 +120,16 @@ class PlannedTask(_PlanningModel):
     objective: TaskObjective
     expected_outputs: tuple[ExpectedOutput, ...] = Field(min_length=1, max_length=10)
     depends_on: tuple[TaskId, ...] = Field(default=(), max_length=10)
+    condition: TaskCondition | None = None
+
+    @model_validator(mode="after")
+    def validate_condition_dependency(self) -> "PlannedTask":
+        if self.condition is not None and self.condition.source_task_id not in self.depends_on:
+            raise ValueError(
+                f"Task '{self.task_id}' condition references '{self.condition.source_task_id}' "
+                "which is not in depends_on"
+            )
+        return self
 
 
 class PlanProposal(_PlanningModel):

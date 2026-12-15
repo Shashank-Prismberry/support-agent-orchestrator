@@ -43,6 +43,7 @@ class TaskOutcomeSummary(_AggregationModel):
     status: TerminalTaskStatus
     specialist: SpecialistName | None = None
     summary: TaskSummary = ""
+    is_empty_result: bool = False
     safe_error_code: SafeErrorCode | None = None
     blocked_by: tuple[TaskId, ...] = Field(default=(), max_length=10)
 
@@ -63,6 +64,7 @@ class TaskOutcomeSummary(_AggregationModel):
             status=result.status,
             specialist=specialist,
             summary=result.summary,
+            is_empty_result=result.is_empty_result,
             safe_error_code=result.safe_error_code,
             blocked_by=result.blocked_by,
         )
@@ -92,6 +94,13 @@ class TaskOutcomeSummary(_AggregationModel):
         elif self.status == "cancelled":
             if self.blocked_by:
                 raise ValueError("A cancelled task outcome cannot specify blocked_by dependencies")
+        elif self.status == "skipped":
+            if self.safe_error_code is not None:
+                raise ValueError("A skipped task outcome cannot contain an error code")
+            if self.blocked_by:
+                raise ValueError("A skipped task outcome cannot specify blocked_by dependencies")
+            if self.is_empty_result:
+                raise ValueError("A skipped task outcome cannot be marked as is_empty_result")
 
         return self
 
@@ -149,14 +158,18 @@ class AggregatedExecutionOutcome(_AggregationModel):
 
         # Validate disposition invariants
         succeeded_count = sum(1 for o in self.task_outcomes if o.status == "succeeded")
+        skipped_count = sum(1 for o in self.task_outcomes if o.status == "skipped")
+        failed_count = sum(1 for o in self.task_outcomes if o.status == "failed")
+        blocked_count = sum(1 for o in self.task_outcomes if o.status == "blocked")
         cancelled_count = sum(1 for o in self.task_outcomes if o.status == "cancelled")
         total_tasks = len(self.task_outcomes)
 
         if self.disposition == "completed":
-            if succeeded_count != total_tasks:
+            if succeeded_count + skipped_count != total_tasks:
                 raise ValueError(
-                    f"A completed disposition requires all tasks to succeed, "
-                    f"got {succeeded_count}/{total_tasks} succeeded"
+                    "A completed disposition requires all tasks to succeed or be skipped, "
+                    f"got {succeeded_count} succeeded and {skipped_count} skipped "
+                    f"out of {total_tasks}"
                 )
             if self.failure_reason is not None:
                 raise ValueError("A completed disposition cannot have a failure_reason")
@@ -167,6 +180,11 @@ class AggregatedExecutionOutcome(_AggregationModel):
                 )
             if succeeded_count == total_tasks:
                 raise ValueError("A partial_failure disposition cannot have all tasks succeeded")
+            if failed_count == 0 and blocked_count == 0 and cancelled_count == 0:
+                raise ValueError(
+                    "A partial_failure disposition requires at least one failed, "
+                    "blocked, or cancelled task"
+                )
         elif self.disposition == "failed":
             if succeeded_count > 0:
                 raise ValueError(
