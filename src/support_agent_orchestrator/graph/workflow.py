@@ -67,6 +67,11 @@ class OrchestrationGraph:
         self._graph = graph
         self._has_checkpointer = has_checkpointer
 
+    @property
+    def has_checkpointer(self) -> bool:
+        """Return whether durable graph checkpointing is enabled."""
+        return self._has_checkpointer
+
     def invoke(self, graph_input: InternalGraphInput) -> WorkflowResult:
         raise AsyncOnlyGraphError(
             "This graph contains an asynchronous request analyzer; use ainvoke()."

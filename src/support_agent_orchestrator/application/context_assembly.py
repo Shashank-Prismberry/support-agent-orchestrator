@@ -123,10 +123,11 @@ def extract_search_terms(
 
 
 def _to_langchain_message(msg: PersistedSessionMessage) -> HumanMessage | AIMessage:
+    msg_id = str(msg.message_id)
     if msg.role == "human":
-        return HumanMessage(content=msg.content)
+        return HumanMessage(content=msg.content, id=msg_id)
     if msg.role == "ai":
-        return AIMessage(content=msg.content)
+        return AIMessage(content=msg.content, id=msg_id)
     raise ValueError(f"Unsupported persisted message role: {msg.role!r}")
 
 

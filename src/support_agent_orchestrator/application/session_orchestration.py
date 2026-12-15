@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import dataclass
 from decimal import Decimal
@@ -221,11 +222,27 @@ class SessionOrchestrationService:
                 current_message=message_text,
                 exclude_message_id=acceptance.message_id,
             )
+            thread_id = derive_thread_id(scope, channel=resolved_channel)
+            has_existing_checkpoint = False
+            if getattr(self._graph, "has_checkpointer", False) and hasattr(
+                self._graph, "aget_state"
+            ):
+                snapshot = await self._graph.aget_state(thread_id=thread_id)
+                checkpoint_values = getattr(snapshot, "values", None)
+                if isinstance(checkpoint_values, Mapping) and checkpoint_values.get("messages"):
+                    has_existing_checkpoint = True
+
+            current_human = HumanMessage(content=message_text, id=str(acceptance.message_id))
+            input_messages = (
+                [current_human]
+                if has_existing_checkpoint
+                else [*assembled.messages, current_human]
+            )
             graph_input = create_internal_graph_input(
                 user_context=user_context,
-                messages=[*assembled.messages, HumanMessage(content=message_text)],
+                messages=input_messages,
                 account_preferences=assembled.account_preferences,
-                thread_id=derive_thread_id(scope, channel=resolved_channel),
+                thread_id=thread_id,
                 conversation_channel=resolved_channel,
                 ticket_id=ticket_id,
             )

@@ -428,3 +428,234 @@ async def test_session_orchestration_recover_abandoned_turn_and_graph_resume() -
     )
     assert res_turn.response_text == "Resumed:confirmed"
     assert completed_leases == ["recovery:unique-token"]
+
+
+async def test_multi_turn_checkpoint_no_duplication_and_isolation() -> None:
+    from datetime import UTC, datetime
+
+    from langgraph.graph import END, START, StateGraph
+
+    from support_agent_orchestrator.application.request_analysis import AnalyzedRequest
+    from support_agent_orchestrator.domain.memory import PersistedSessionMessage
+    from support_agent_orchestrator.domain.state import AgentState
+    from support_agent_orchestrator.graph.workflow import OrchestrationGraph
+
+    saver = InMemorySaver()
+    seen_input_counts: list[int] = []
+
+    class _MultiTurnState(AgentState):
+        analyzed_request: object
+        planning_result: object
+
+    def responder(state: _MultiTurnState) -> dict[str, object]:
+        seen_input_counts.append(len(state["messages"]))
+        last_human = state["messages"][-1]
+        return {
+            "analyzed_request": AnalyzedRequest(
+                request=RequestAnalysisInput(current_request=str(last_human.content)),
+                analysis=RequestAnalysis(
+                    mode="quick", intent="general_support", requested_outcomes=("reply",)
+                ),
+            ),
+            "planning_result": None,
+            "messages": [AIMessage(content=f"Reply:{last_human.content}")],
+        }
+
+    def _build_graph() -> OrchestrationGraph:
+        sg = StateGraph(_MultiTurnState)
+        sg.add_node("responder", responder)
+        sg.add_edge(START, "responder")
+        sg.add_edge("responder", END)
+        return OrchestrationGraph(sg.compile(checkpointer=saver), has_checkpointer=True)
+
+    class _MultiAcceptor:
+        def __init__(self) -> None:
+            self.counter = 0
+            self.repo: _MultiMemoryRepo | None = None
+
+        async def accept(self, candidate):
+            self.counter += 1
+            msg_id = UUID(f"00000000-0000-0000-0000-{self.counter:012d}")
+            exec_id = UUID(f"10000000-0000-0000-0000-{self.counter:012d}")
+            if self.repo is not None:
+                self.repo.append_message(
+                    candidate.request.scope.conversation_id,
+                    PersistedSessionMessage(
+                        message_id=msg_id,
+                        role="human",
+                        content=candidate.request.message,
+                        message_order=self.counter * 2 - 1,
+                        created_at=datetime.now(UTC),
+                    ),
+                )
+            return AtomicAcceptanceRecord(
+                outcome="accepted",
+                execution_id=exec_id,
+                message_id=msg_id,
+            )
+
+    class _MultiMemoryRepo(SessionMemoryRepository):
+        def __init__(self) -> None:
+            self.by_conv: dict[str, list[PersistedSessionMessage]] = {}
+            self.ai_counter = 0
+
+        def append_message(self, conv_id: str, msg: PersistedSessionMessage) -> None:
+            self.by_conv.setdefault(conv_id, []).append(msg)
+
+        async def load_recent_messages(self, scope, *, limit=20, exclude_message_id=None):
+            return ()
+
+        async def load_messages_with_metadata(self, scope, *, limit=20, exclude_message_id=None):
+            msgs = [
+                m
+                for m in self.by_conv.get(scope.conversation_id, [])
+                if exclude_message_id is None or m.message_id != exclude_message_id
+            ]
+            return tuple(msgs[-limit:])
+
+        async def search_conversation_messages(
+            self, scope, *, terms, limit=20, before_message_order=None
+        ):
+            return ()
+
+        async def complete_turn(
+            self, *, execution_id, scope, content, expected_status="running", lease_owner=None
+        ):
+            self.ai_counter += 1
+            self.append_message(
+                scope.conversation_id,
+                PersistedSessionMessage(
+                    message_id=UUID(f"20000000-0000-0000-0000-{self.ai_counter:012d}"),
+                    role="ai",
+                    content=content,
+                    message_order=len(self.by_conv.get(scope.conversation_id, [])) + 1,
+                    created_at=datetime.now(UTC),
+                ),
+            )
+
+        async def mark_running(
+            self, *, execution_id, scope, lease_duration_seconds=150.0, lease_owner=None
+        ):
+            return lease_owner or "lease-1"
+
+        async def renew_lease(
+            self, *, execution_id, scope, lease_owner, lease_duration_seconds=150.0
+        ):
+            return True
+
+        async def recover_abandoned_execution(
+            self,
+            *,
+            execution_id,
+            scope,
+            checkpoint_available,
+            lease_duration_seconds=150.0,
+            recovery_owner=None,
+        ):
+            raise NotImplementedError
+
+        async def mark_failed(self, *, execution_id, scope, lease_owner=None):
+            pass
+
+        async def mark_cancelled(self, *, execution_id, scope, lease_owner=None):
+            pass
+
+        async def mark_waiting_for_approval(self, *, execution_id, scope, lease_owner=None):
+            pass
+
+        async def claim_waiting_for_approval(
+            self, *, execution_id, scope, lease_duration_seconds=150.0, lease_owner=None
+        ):
+            return "claim"
+
+        async def reclaim_expired_execution_for_approval(
+            self, *, execution_id, scope, lease_duration_seconds=150.0, lease_owner=None
+        ):
+            return None
+
+        async def get_execution_status(self, *, execution_id, scope):
+            return "completed"
+
+        async def get_assistant_response(self, *, execution_id, scope):
+            return None
+
+    repo = _MultiMemoryRepo()
+    acceptor = _MultiAcceptor()
+    acceptor.repo = repo
+
+    def _make_svc() -> SessionOrchestrationService:
+        return SessionOrchestrationService(
+            acceptance_service=RequestAcceptanceService(acceptor),
+            memory_repository=repo,
+            context_assembler=ContextAssemblyService(memory_repository=repo),
+            graph=_build_graph(),
+        )
+
+    svc1 = _make_svc()
+
+    thread_a = derive_thread_id(
+        TrustedRequestScope(org_id=ORG_A, user_id=USER_A, conversation_id="conv-multi-A")
+    )
+    # Turn 1 initializes checkpoint state
+    r1 = await svc1.handle_turn(
+        user_context=_user_context(),
+        conversation_id="conv-multi-A",
+        request_id="req-1",
+        message_text="Turn 1",
+    )
+    assert r1.response_text == "Reply:Turn 1"
+    snap1 = await _build_graph().aget_state(thread_id=thread_a)
+    turn1_human_id = snap1.values["messages"][0].id
+    turn1_ai_id = snap1.values["messages"][1].id
+
+    # Turn 2 appends only Turn 2 human + AI
+    r2 = await svc1.handle_turn(
+        user_context=_user_context(),
+        conversation_id="conv-multi-A",
+        request_id="req-2",
+        message_text="Turn 2",
+    )
+    assert r2.response_text == "Reply:Turn 2"
+
+    # Simulated worker restart: fresh service + compiled graph sharing same saver
+    svc2 = _make_svc()
+    r3 = await svc2.handle_turn(
+        user_context=_user_context(),
+        conversation_id="conv-multi-A",
+        request_id="req-3",
+        message_text="Turn 3",
+    )
+    assert r3.response_text == "Reply:Turn 3"
+
+    # Graph saw exactly 1, 3, 5 messages on turns 1, 2, 3 (no duplication!)
+    assert seen_input_counts == [1, 3, 5]
+
+    snap_a = await _build_graph().aget_state(thread_id=thread_a)
+    msgs_a = snap_a.values["messages"]
+    assert [m.content for m in msgs_a] == [
+        "Turn 1",
+        "Reply:Turn 1",
+        "Turn 2",
+        "Reply:Turn 2",
+        "Turn 3",
+        "Reply:Turn 3",
+    ]
+    # Existing checkpointed message IDs remain stable across turns
+    assert msgs_a[0].id == turn1_human_id
+    assert msgs_a[1].id == turn1_ai_id
+    assert len({m.id for m in msgs_a}) == 6
+
+    # Separate conversation stays isolated
+    r_b = await svc2.handle_turn(
+        user_context=_user_context(),
+        conversation_id="conv-multi-B",
+        request_id="req-b1",
+        message_text="Other conv",
+    )
+    assert r_b.response_text == "Reply:Other conv"
+    thread_b = derive_thread_id(
+        TrustedRequestScope(org_id=ORG_A, user_id=USER_A, conversation_id="conv-multi-B")
+    )
+    snap_b = await _build_graph().aget_state(thread_id=thread_b)
+    assert [m.content for m in snap_b.values["messages"]] == ["Other conv", "Reply:Other conv"]
+    assert len((await _build_graph().aget_state(thread_id=thread_a)).values["messages"]) == 6
