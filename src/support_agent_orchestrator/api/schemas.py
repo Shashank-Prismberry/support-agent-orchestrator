@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any, Literal
 from uuid import UUID
 
@@ -90,3 +91,56 @@ class InternalHitlDecisionResponse(BaseModel):
     decision_id: UUID
     execution_id: UUID
     decision: Literal["approved", "rejected"]
+
+
+class ConversationSummaryResponse(BaseModel):
+    """Grouped conversation metadata projected from orchestrator.session_messages."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str
+    thread_id: str
+    mode: Literal["customer", "copilot"]
+    title: str
+    message_count: int
+    last_message: str
+    last_message_role: Literal["human", "ai"]
+    created_at: datetime
+    updated_at: datetime
+
+
+class ConversationListResponse(BaseModel):
+    """Paginated list of user-owned conversations."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    items: list[ConversationSummaryResponse]
+    total: int
+    limit: int
+    offset: int
+
+
+class ConversationMessageItemResponse(BaseModel):
+    """Single chronological message from orchestrator.session_messages."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    message_id: UUID
+    role: Literal["human", "ai"]
+    content: str
+    message_order: int
+    created_at: datetime
+
+
+class ConversationMessagesResponse(BaseModel):
+    """Paginated chronological message history for an owned conversation."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    conversation_id: str
+    thread_id: str
+    mode: Literal["customer", "copilot"]
+    messages: list[ConversationMessageItemResponse]
+    total: int
+    limit: int
+    offset: int

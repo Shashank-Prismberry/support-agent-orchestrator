@@ -7,7 +7,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Any
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid4
 
 from fastapi import FastAPI, Header, Query, Request
@@ -67,12 +67,18 @@ from support_agent_orchestrator.infrastructure.database import (
     create_session_factory,
     dispose_database_engine,
 )
+from support_agent_orchestrator.infrastructure.memory import PostgresSessionMemoryRepository
 from support_agent_orchestrator.ports.memory import (
+    ConversationHistoryRepository,
     ExecutionTransitionError,
     StaleLeaseError,
 )
 
 from .schemas import (
+    ConversationListResponse,
+    ConversationMessageItemResponse,
+    ConversationMessagesResponse,
+    ConversationSummaryResponse,
     ErrorBody,
     ErrorEnvelope,
     ExecutionStatusResponse,
@@ -144,6 +150,7 @@ def create_app(
     setup_checkpointer: bool = True,
     internal_verifier: InternalServiceVerifier | None = None,
     hitl_coordinator: HitlDecisionCoordinator | None = None,
+    conversation_repo: ConversationHistoryRepository | None = None,
 ) -> FastAPI:
     """Construct the Orchestrator FastAPI app with explicit production or test dependencies."""
 
@@ -155,6 +162,7 @@ def create_app(
             app.state.readiness_check = readiness_check
             app.state.internal_verifier = internal_verifier
             app.state.hitl_coordinator = hitl_coordinator
+            app.state.conversation_repo = conversation_repo
             yield
             return
 
@@ -194,6 +202,9 @@ def create_app(
             ckpt = getattr(graph._graph, "checkpointer", None)
             app.state.request_service = svc
             app.state.checkpointer = ckpt
+            app.state.conversation_repo = conversation_repo or PostgresSessionMemoryRepository(
+                session_factory
+            )
 
             allowed_services = {
                 s.strip()
@@ -443,18 +454,14 @@ def create_app(
             response_text=result.response_text,
         )
 
-    @app.post(
-        "/internal/hitl/decision",
-        response_model=InternalHitlDecisionResponse,
-        include_in_schema=False,
-    )
-    async def receive_internal_hitl_decision(
+    async def _verify_internal(
         request: Request,
-        x_service_id: str | None = Header(default=None, alias="X-Service-Id"),
-        x_timestamp: str | None = Header(default=None, alias="X-Timestamp"),
-        x_service_signature: str | None = Header(default=None, alias="X-Service-Signature"),
-    ) -> InternalHitlDecisionResponse | JSONResponse:
-        raw_body = await request.body()
+        x_service_id: str | None,
+        x_timestamp: str | None,
+        x_request_id: str | None,
+        x_service_signature: str | None,
+        raw_body: bytes,
+    ) -> JSONResponse | None:
         verifier: InternalServiceVerifier | None = getattr(
             request.app.state, "internal_verifier", None
         )
@@ -471,7 +478,138 @@ def create_app(
             method=request.method,
             path=request.url.path,
             raw_body=raw_body,
+            request_id=x_request_id,
         )
+        return None
+
+    @app.get(
+        "/internal/conversations",
+        response_model=ConversationListResponse,
+        include_in_schema=False,
+    )
+    async def list_internal_conversations(
+        request: Request,
+        org_id: Annotated[UUID, Query(...)],
+        user_id: Annotated[UUID, Query(...)],
+        mode: Annotated[Literal["customer", "copilot"] | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=100)] = 20,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        x_service_id: Annotated[str | None, Header(alias="X-Service-Id")] = None,
+        x_timestamp: Annotated[str | None, Header(alias="X-Timestamp")] = None,
+        x_request_id: Annotated[str | None, Header(alias="X-Request-ID")] = None,
+        x_service_signature: Annotated[str | None, Header(alias="X-Service-Signature")] = None,
+    ) -> ConversationListResponse | JSONResponse:
+        raw_body = await request.body()
+        auth_err = await _verify_internal(
+            request, x_service_id, x_timestamp, x_request_id, x_service_signature, raw_body
+        )
+        if auth_err is not None:
+            return auth_err
+
+        repo: ConversationHistoryRepository | None = getattr(
+            request.app.state, "conversation_repo", None
+        )
+        if repo is None:
+            return _error_response(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Conversation history repository is not available",
+            )
+
+        page = await repo.list_conversations(
+            org_id=org_id,
+            user_id=user_id,
+            mode=mode,
+            limit=limit,
+            offset=offset,
+        )
+        return ConversationListResponse(
+            items=[
+                ConversationSummaryResponse(**item.model_dump())
+                for item in page.items
+            ],
+            total=page.total,
+            limit=page.limit,
+            offset=page.offset,
+        )
+
+    @app.get(
+        "/internal/conversations/{conversation_id}/messages",
+        response_model=ConversationMessagesResponse,
+        include_in_schema=False,
+    )
+    async def list_internal_conversation_messages(
+        conversation_id: str,
+        request: Request,
+        org_id: Annotated[UUID, Query(...)],
+        user_id: Annotated[UUID, Query(...)],
+        mode: Annotated[Literal["customer", "copilot"] | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        x_service_id: Annotated[str | None, Header(alias="X-Service-Id")] = None,
+        x_timestamp: Annotated[str | None, Header(alias="X-Timestamp")] = None,
+        x_request_id: Annotated[str | None, Header(alias="X-Request-ID")] = None,
+        x_service_signature: Annotated[str | None, Header(alias="X-Service-Signature")] = None,
+    ) -> ConversationMessagesResponse | JSONResponse:
+        raw_body = await request.body()
+        auth_err = await _verify_internal(
+            request, x_service_id, x_timestamp, x_request_id, x_service_signature, raw_body
+        )
+        if auth_err is not None:
+            return auth_err
+
+        repo: ConversationHistoryRepository | None = getattr(
+            request.app.state, "conversation_repo", None
+        )
+        if repo is None:
+            return _error_response(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "Conversation history repository is not available",
+            )
+
+        page = await repo.list_conversation_messages(
+            org_id=org_id,
+            user_id=user_id,
+            conversation_id=conversation_id,
+            mode=mode,
+            limit=limit,
+            offset=offset,
+        )
+        if page is None:
+            return _error_response(404, "NOT_FOUND", "Conversation not found")
+
+        return ConversationMessagesResponse(
+            conversation_id=page.conversation_id,
+            thread_id=page.thread_id,
+            mode=page.mode,
+            messages=[
+                ConversationMessageItemResponse(**msg.model_dump())
+                for msg in page.messages
+            ],
+            total=page.total,
+            limit=page.limit,
+            offset=page.offset,
+        )
+
+    @app.post(
+        "/internal/hitl/decision",
+        response_model=InternalHitlDecisionResponse,
+        include_in_schema=False,
+    )
+    async def receive_internal_hitl_decision(
+        request: Request,
+        x_service_id: str | None = Header(default=None, alias="X-Service-Id"),
+        x_timestamp: str | None = Header(default=None, alias="X-Timestamp"),
+        x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+        x_service_signature: str | None = Header(default=None, alias="X-Service-Signature"),
+    ) -> InternalHitlDecisionResponse | JSONResponse:
+        raw_body = await request.body()
+        auth_err = await _verify_internal(
+            request, x_service_id, x_timestamp, x_request_id, x_service_signature, raw_body
+        )
+        if auth_err is not None:
+            return auth_err
 
         try:
             decoded = json.loads(raw_body.decode("utf-8"))

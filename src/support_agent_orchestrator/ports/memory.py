@@ -10,7 +10,12 @@ from uuid import UUID
 from langchain_core.messages import AIMessage, HumanMessage
 
 from support_agent_orchestrator.domain.acceptance import TrustedRequestScope
-from support_agent_orchestrator.domain.memory import PersistedSessionMessage
+from support_agent_orchestrator.domain.memory import (
+    ConversationListPage,
+    ConversationMessagesPage,
+    PersistedConversationChannel,
+    PersistedSessionMessage,
+)
 
 DEFAULT_SESSION_HISTORY_LIMIT = 20
 MAX_SESSION_HISTORY_LIMIT = 100
@@ -198,3 +203,29 @@ class SessionMemoryRepository(Protocol):
         limit: int = DEFAULT_SESSION_HISTORY_LIMIT,
         before_message_order: int | None = None,
     ) -> tuple[PersistedSessionMessage, ...]: ...
+
+
+@runtime_checkable
+class ConversationHistoryRepository(Protocol):
+    """Read-only tenant- and user-scoped history queries for persisted conversations."""
+
+    async def list_conversations(
+        self,
+        *,
+        org_id: UUID,
+        user_id: UUID,
+        mode: PersistedConversationChannel | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> ConversationListPage: ...
+
+    async def list_conversation_messages(
+        self,
+        *,
+        org_id: UUID,
+        user_id: UUID,
+        conversation_id: str,
+        mode: PersistedConversationChannel | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> ConversationMessagesPage | None: ...

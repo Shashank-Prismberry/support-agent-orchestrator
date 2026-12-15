@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage
-from sqlalchemy import and_, func, insert, or_, select, text, update
+from sqlalchemy import and_, case, func, insert, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -15,7 +15,13 @@ from support_agent_orchestrator.domain.checkpointing import (
     derive_thread_id,
     resolve_scoped_conversation_channel,
 )
-from support_agent_orchestrator.domain.memory import PersistedSessionMessage
+from support_agent_orchestrator.domain.memory import (
+    ConversationListPage,
+    ConversationMessagesPage,
+    ConversationSummary,
+    PersistedConversationChannel,
+    PersistedSessionMessage,
+)
 from support_agent_orchestrator.infrastructure.acceptance import _lock_conversation
 from support_agent_orchestrator.infrastructure.acceptance_tables import (
     executions,
@@ -25,6 +31,7 @@ from support_agent_orchestrator.ports.memory import (
     DEFAULT_EXECUTION_LEASE_SECONDS,
     DEFAULT_SESSION_HISTORY_LIMIT,
     MAX_SESSION_HISTORY_LIMIT,
+    ConversationHistoryRepository,
     DuplicateAssistantResponseError,
     ExecutionInProgressError,
     ExecutionRecoveryResult,
@@ -73,7 +80,7 @@ def _normalize_search_terms(terms: Sequence[str]) -> tuple[str, ...]:
     return tuple(normalized)
 
 
-class PostgresSessionMemoryRepository(SessionMemoryRepository):
+class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHistoryRepository):
     """Tenant-scoped PostgreSQL repository for session messages and execution states."""
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
@@ -782,3 +789,226 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository):
         )
         async with self._session_factory() as session:
             return await session.scalar(stmt)
+
+    async def list_conversations(
+        self,
+        *,
+        org_id: UUID,
+        user_id: UUID,
+        mode: PersistedConversationChannel | None = None,
+        limit: int = 20,
+        offset: int = 0,
+    ) -> ConversationListPage:
+        bounded_limit = max(1, min(int(limit), 100))
+        bounded_offset = max(0, int(offset))
+        conditions = [
+            session_messages.c.org_id == org_id,
+            session_messages.c.user_id == user_id,
+        ]
+        if mode == "copilot":
+            conditions.append(session_messages.c.conversation_id.startswith("copilot:"))
+        elif mode == "customer":
+            conditions.append(~session_messages.c.conversation_id.startswith("copilot:"))
+
+        total_stmt = select(func.count(func.distinct(session_messages.c.conversation_id))).where(
+            and_(*conditions)
+        )
+        agg_stmt = (
+            select(
+                session_messages.c.conversation_id,
+                func.count(session_messages.c.message_id).label("message_count"),
+                func.min(session_messages.c.created_at).label("created_at"),
+                func.max(session_messages.c.created_at).label("updated_at"),
+            )
+            .where(and_(*conditions))
+            .group_by(session_messages.c.conversation_id)
+            .order_by(
+                func.max(session_messages.c.created_at).desc(),
+                session_messages.c.conversation_id.asc(),
+            )
+            .limit(bounded_limit)
+            .offset(bounded_offset)
+        )
+
+        async with self._session_factory() as session:
+            total = int((await session.scalar(total_stmt)) or 0)
+            agg_rows = (await session.execute(agg_stmt)).all()
+            if not agg_rows:
+                return ConversationListPage(
+                    items=(),
+                    total=total,
+                    limit=bounded_limit,
+                    offset=bounded_offset,
+                )
+
+            conv_ids = [row.conversation_id for row in agg_rows]
+            latest_ranked = (
+                select(
+                    session_messages.c.conversation_id.label("conversation_id"),
+                    session_messages.c.content.label("content"),
+                    session_messages.c.role.label("role"),
+                    func.row_number()
+                    .over(
+                        partition_by=session_messages.c.conversation_id,
+                        order_by=session_messages.c.message_order.desc(),
+                    )
+                    .label("rn"),
+                )
+                .where(
+                    session_messages.c.org_id == org_id,
+                    session_messages.c.user_id == user_id,
+                    session_messages.c.conversation_id.in_(conv_ids),
+                )
+                .subquery()
+            )
+            latest_rows = (
+                await session.execute(
+                    select(
+                        latest_ranked.c.conversation_id,
+                        latest_ranked.c.content,
+                        latest_ranked.c.role,
+                    ).where(latest_ranked.c.rn == 1)
+                )
+            ).all()
+
+            first_ranked = (
+                select(
+                    session_messages.c.conversation_id.label("conversation_id"),
+                    session_messages.c.content.label("content"),
+                    func.row_number()
+                    .over(
+                        partition_by=session_messages.c.conversation_id,
+                        order_by=(
+                            case((session_messages.c.role == "human", 0), else_=1),
+                            session_messages.c.message_order.asc(),
+                        ),
+                    )
+                    .label("rn"),
+                )
+                .where(
+                    session_messages.c.org_id == org_id,
+                    session_messages.c.user_id == user_id,
+                    session_messages.c.conversation_id.in_(conv_ids),
+                )
+                .subquery()
+            )
+            first_rows = (
+                await session.execute(
+                    select(
+                        first_ranked.c.conversation_id,
+                        first_ranked.c.content,
+                    ).where(first_ranked.c.rn == 1)
+                )
+            ).all()
+
+        latest_by_conv = {row.conversation_id: (row.content, row.role) for row in latest_rows}
+        first_by_conv = {row.conversation_id: row.content for row in first_rows}
+
+        items: list[ConversationSummary] = []
+        for row in agg_rows:
+            conv_id = row.conversation_id
+            resolved_conv, resolved_mode = resolve_scoped_conversation_channel(conv_id)
+            raw_thread = (
+                resolved_conv[len("copilot:") :]
+                if resolved_mode == "copilot" and resolved_conv.startswith("copilot:")
+                else resolved_conv
+            )
+            title_src = " ".join((first_by_conv.get(conv_id) or "").split())
+            if not title_src:
+                title = f"Chat {raw_thread[:8]}"
+            elif len(title_src) > 48:
+                title = f"{title_src[:45]}..."
+            else:
+                title = title_src
+
+            last_content, last_role = latest_by_conv[conv_id]
+            items.append(
+                ConversationSummary(
+                    conversation_id=resolved_conv,
+                    thread_id=raw_thread,
+                    mode=resolved_mode,
+                    title=title,
+                    message_count=int(row.message_count),
+                    last_message=last_content,
+                    last_message_role=last_role,
+                    created_at=row.created_at,
+                    updated_at=row.updated_at,
+                )
+            )
+
+        return ConversationListPage(
+            items=tuple(items),
+            total=total,
+            limit=bounded_limit,
+            offset=bounded_offset,
+        )
+
+    async def list_conversation_messages(
+        self,
+        *,
+        org_id: UUID,
+        user_id: UUID,
+        conversation_id: str,
+        mode: PersistedConversationChannel | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> ConversationMessagesPage | None:
+        bounded_limit = max(1, min(int(limit), 200))
+        bounded_offset = max(0, int(offset))
+        try:
+            scoped_conv_id, resolved_mode = resolve_scoped_conversation_channel(
+                conversation_id.strip(),
+                mode,
+            )
+        except ValueError:
+            return None
+
+        conditions = and_(
+            session_messages.c.org_id == org_id,
+            session_messages.c.user_id == user_id,
+            session_messages.c.conversation_id == scoped_conv_id,
+        )
+        total_stmt = select(func.count(session_messages.c.message_id)).where(conditions)
+        msg_stmt = (
+            select(
+                session_messages.c.message_id,
+                session_messages.c.role,
+                session_messages.c.content,
+                session_messages.c.message_order,
+                session_messages.c.created_at,
+            )
+            .where(conditions)
+            .order_by(session_messages.c.message_order.asc())
+            .limit(bounded_limit)
+            .offset(bounded_offset)
+        )
+
+        async with self._session_factory() as session:
+            total = int((await session.scalar(total_stmt)) or 0)
+            if total == 0:
+                return None
+            rows = (await session.execute(msg_stmt)).all()
+
+        raw_thread = (
+            scoped_conv_id[len("copilot:") :]
+            if resolved_mode == "copilot" and scoped_conv_id.startswith("copilot:")
+            else scoped_conv_id
+        )
+        return ConversationMessagesPage(
+            conversation_id=scoped_conv_id,
+            thread_id=raw_thread,
+            mode=resolved_mode,
+            messages=tuple(
+                PersistedSessionMessage(
+                    message_id=row.message_id,
+                    role=row.role,
+                    content=row.content,
+                    message_order=row.message_order,
+                    created_at=row.created_at,
+                )
+                for row in rows
+            ),
+            total=total,
+            limit=bounded_limit,
+            offset=bounded_offset,
+        )

@@ -8,6 +8,7 @@ import hmac
 import logging
 import time
 from collections.abc import Callable, Collection
+from uuid import UUID
 
 from support_agent_orchestrator.ports.redis import RedisStreamTransport
 
@@ -38,9 +39,14 @@ def build_internal_signature(
     path: str,
     raw_body: bytes,
     secret: str,
+    request_id: str | None = None,
 ) -> str:
     """Compute HMAC-SHA256 hex digest matching v4.1 Backend/MCP canonicalization."""
-    canonical = f"{service_id}:{timestamp}:{method.upper()}:{path}:{compute_body_sha256(raw_body)}"
+    body_hash = compute_body_sha256(raw_body)
+    if request_id is not None:
+        canonical = f"{service_id}:{timestamp}:{request_id}:{method.upper()}:{path}:{body_hash}"
+    else:
+        canonical = f"{service_id}:{timestamp}:{method.upper()}:{path}:{body_hash}"
     return hmac.new(
         secret.encode("utf-8"),
         canonical.encode("utf-8"),
@@ -77,6 +83,7 @@ class InternalServiceVerifier:
         method: str,
         path: str,
         raw_body: bytes,
+        request_id: str | None = None,
     ) -> str:
         """Verify HMAC headers, timestamp window, constant-time digest, and fail-closed replay."""
         if not self._secret:
@@ -103,6 +110,15 @@ class InternalServiceVerifier:
         except ValueError as exc:
             raise InternalServiceAuthError("Malformed X-Timestamp header") from exc
 
+        clean_request_id: str | None = None
+        if request_id is not None:
+            raw_req_id = request_id.strip() if isinstance(request_id, str) else ""
+            try:
+                UUID(raw_req_id)
+            except ValueError as exc:
+                raise InternalServiceAuthError("Malformed X-Request-ID header") from exc
+            clean_request_id = raw_req_id
+
         now_ts = int(self._clock())
         if abs(now_ts - req_ts) > self._max_skew_seconds:
             raise InternalServiceAuthError(
@@ -116,6 +132,7 @@ class InternalServiceVerifier:
             path=path,
             raw_body=raw_body,
             secret=self._secret,
+            request_id=clean_request_id,
         )
         sig_clean = signature.strip().lower()
         if not hmac.compare_digest(sig_clean, expected_sig):
@@ -129,11 +146,21 @@ class InternalServiceVerifier:
         replay_ttl = self._max_skew_seconds * 2
         replay_key = f"internal:sig:{clean_service_id}:{sig_clean}"
         try:
+            if clean_request_id is not None:
+                req_claimed = await self._replay_transport.set_key_nx(
+                    f"internal:req:{clean_service_id}:{clean_request_id}",
+                    "1",
+                    ttl_seconds=replay_ttl,
+                )
+                if not req_claimed:
+                    raise InternalServiceAuthError("Replayed internal request ID rejected")
             claimed = await self._replay_transport.set_key_nx(
                 replay_key,
                 "1",
                 ttl_seconds=replay_ttl,
             )
+        except InternalServiceAuthError:
+            raise
         except asyncio.CancelledError:
             raise
         except Exception as exc:
