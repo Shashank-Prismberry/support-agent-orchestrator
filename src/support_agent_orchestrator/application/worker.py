@@ -895,6 +895,9 @@ class RedisChatWorker:
                 raise
             except Exception as exc:
                 logger.warning("Redis worker loop error (%s)", type(exc).__name__)
+                if "NOGROUP" in str(exc):
+                    with suppress(Exception):
+                        await self.startup()
                 await asyncio.sleep(sleep_on_error)
 
 
