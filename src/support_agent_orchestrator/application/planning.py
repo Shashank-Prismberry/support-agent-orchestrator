@@ -140,6 +140,10 @@ def validate_plan_proposal(proposal: object) -> ValidatedPlan:
             raise PlanValidationError("A task cannot depend on itself")
         if any(dependency not in task_ids for dependency in task.depends_on):
             raise PlanValidationError("A task references an unknown dependency")
+        if task.condition is not None and task.condition.source_task_id not in task.depends_on:
+            raise PlanValidationError(
+                "A task condition must reference a declared dependency in depends_on"
+            )
 
     depth_by_id: dict[str, int] = {}
     visiting: set[str] = set()

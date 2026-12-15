@@ -5,8 +5,10 @@ workflow deadlines, and cooperative cancellation without LangGraph integration.
 """
 
 import asyncio
+import json
 import logging
-from typing import Final
+from decimal import Decimal, InvalidOperation
+from typing import Final, Literal
 
 from support_agent_orchestrator.config.settings import Settings
 from support_agent_orchestrator.domain.context import TrustedUserContext
@@ -19,9 +21,12 @@ from support_agent_orchestrator.domain.execution import (
 )
 from support_agent_orchestrator.domain.planning import PlannedTask, TaskId, ValidatedPlan
 from support_agent_orchestrator.ports.execution import (
+    MAX_DEPENDENCY_STRUCTURED_CHARACTERS,
+    MAX_DEPENDENCY_STRUCTURED_ITEMS,
     MAX_DEPENDENCY_SUMMARIES,
     MAX_DEPENDENCY_SUMMARY_CHARACTERS,
     MAX_TOTAL_DEPENDENCY_CHARACTERS,
+    DependencyStructuredOutput,
     SpecialistTaskExecutor,
     SpecialistTaskRequest,
 )
@@ -39,15 +44,163 @@ DEFAULT_WORKFLOW_DEADLINE_SECONDS: Final[float] = float(
 TASK_TIMEOUT_CODE: Final[str] = "TASK_TIMEOUT"
 INVALID_EXECUTOR_RESULT_CODE: Final[str] = "INVALID_EXECUTOR_RESULT"
 INTERNAL_FAILURE_CODE: Final[str] = "INTERNAL_FAILURE"
+CONDITION_EVALUATION_ERROR_CODE: Final[str] = "CONDITION_EVALUATION_ERROR"
+
+
+def _types_compatible(actual: object, expected: object) -> bool:
+    """Strict type compatibility check treating bool as distinct from int/float."""
+    if isinstance(expected, bool):
+        return isinstance(actual, bool)
+    if isinstance(expected, (int, float)):
+        return isinstance(actual, (int, float)) and not isinstance(actual, bool)
+    if isinstance(expected, str):
+        return isinstance(actual, str)
+    return False
+
+
+def _evaluate_task_condition(
+    task: PlannedTask,
+    state: DagExecutionState,
+) -> tuple[Literal["satisfied", "not_satisfied", "error"], str | None]:
+    """Evaluate a task's bounded, deterministic execution condition against dependency outputs."""
+    cond = task.condition
+    if cond is None:
+        return "satisfied", None
+
+    if cond.source_task_id not in task.depends_on:
+        return "error", f"Condition references undeclared dependency '{cond.source_task_id}'."
+
+    dep_result = state.get_result(cond.source_task_id)
+    if dep_result is None:
+        return "error", f"Missing dependency result for '{cond.source_task_id}'."
+    if dep_result.status != "succeeded":
+        return (
+            "not_satisfied",
+            f"Skipped because dependency '{cond.source_task_id}' did not succeed.",
+        )
+
+    if cond.kind == "non_empty_output":
+        if dep_result.is_empty_result or not dep_result.structured_outputs:
+            return (
+                "not_satisfied",
+                f"Skipped because '{cond.source_task_id}' returned no matching records.",
+            )
+        return "satisfied", None
+
+    if cond.kind in ("field_equals", "field_not_equals"):
+        if dep_result.is_empty_result or not dep_result.structured_outputs:
+            return (
+                "not_satisfied",
+                f"Skipped because '{cond.source_task_id}' returned no matching records.",
+            )
+        record = dep_result.structured_outputs[0]
+        assert cond.field_name is not None
+        if cond.field_name not in record:
+            return (
+                "error",
+                f"Condition field '{cond.field_name}' is missing from "
+                f"'{cond.source_task_id}' output.",
+            )
+        actual = record[cond.field_name]
+        if not _types_compatible(actual, cond.expected_value):
+            return (
+                "error",
+                f"Condition field '{cond.field_name}' in '{cond.source_task_id}' "
+                "has incompatible type.",
+            )
+        if cond.kind == "field_equals":
+            if actual == cond.expected_value:
+                return "satisfied", None
+            return (
+                "not_satisfied",
+                f"Skipped because '{cond.field_name}' did not match required value.",
+            )
+        if actual != cond.expected_value:
+            return "satisfied", None
+        return (
+            "not_satisfied",
+            f"Skipped because '{cond.field_name}' matched excluded value.",
+        )
+
+    if cond.kind == "refund_eligible":
+        if dep_result.is_empty_result or not dep_result.structured_outputs:
+            return (
+                "not_satisfied",
+                f"Skipped because '{cond.source_task_id}' returned no invoice details.",
+            )
+        record = dep_result.structured_outputs[0]
+        status_val = record.get("status")
+        if status_val is not None:
+            if not isinstance(status_val, str):
+                return (
+                    "error",
+                    f"Invoice status in '{cond.source_task_id}' has invalid type.",
+                )
+            if status_val.strip().lower() == "refunded":
+                return (
+                    "not_satisfied",
+                    "Skipped because this invoice has already been refunded (status: refunded).",
+                )
+        remaining_val = record.get("remaining_balance")
+        if remaining_val is not None:
+            if isinstance(remaining_val, bool) or not isinstance(remaining_val, (int, float, str)):
+                return (
+                    "error",
+                    f"Invoice remaining_balance in '{cond.source_task_id}' has invalid type.",
+                )
+            try:
+                remaining_dec = Decimal(str(remaining_val))
+            except InvalidOperation:
+                return (
+                    "error",
+                    f"Invoice remaining_balance in '{cond.source_task_id}' is not numeric.",
+                )
+            if not remaining_dec.is_finite():
+                return (
+                    "error",
+                    f"Invoice remaining_balance in '{cond.source_task_id}' is not finite.",
+                )
+            if remaining_dec <= Decimal("0"):
+                return (
+                    "not_satisfied",
+                    "Skipped because this invoice has no remaining refundable balance "
+                    "(already refunded).",
+                )
+        if "refund_eligible" not in record:
+            return (
+                "error",
+                f"Condition field 'refund_eligible' is missing from "
+                f"'{cond.source_task_id}' output.",
+            )
+        eligible = record["refund_eligible"]
+        if not isinstance(eligible, bool):
+            return (
+                "error",
+                f"Condition field 'refund_eligible' in '{cond.source_task_id}' has invalid type.",
+            )
+        if not eligible:
+            return (
+                "not_satisfied",
+                "Skipped because the invoice is not eligible for a refund.",
+            )
+        return "satisfied", None
+
+    return "error", f"Unsupported condition kind '{cond.kind}'."
 
 
 def resolve_task_dependencies(state: DagExecutionState) -> DagExecutionState:
-    """Evaluate pending tasks and transition them to ready or blocked as dependencies resolve.
+    """Evaluate pending tasks and transition them to ready, blocked, skipped, or failed.
 
     Rules:
-    - If all direct dependencies have status 'succeeded', task becomes 'ready'.
     - If any direct dependency is in ('failed', 'blocked', 'cancelled'), task becomes 'blocked'.
-    - 'blocked_by' contains only direct dependencies that prevented execution.
+    - Wait until all direct dependencies reach terminal status before evaluating skip/ready.
+    - If any direct dependency has status 'skipped', task becomes 'skipped' (skip propagation).
+    - If all direct dependencies have status 'succeeded':
+      - Verify dependency TaskResults exist (missing result fails safely).
+      - Evaluate task.condition (if present):
+        - satisfied -> 'ready'
+        - not_satisfied -> 'skipped'
+        - evaluation error (missing field / type mismatch) -> 'failed'
     - Evaluates cascading downstream dependencies until no further transitions can occur.
     """
     changed = True
@@ -73,12 +226,71 @@ def resolve_task_dependencies(state: DagExecutionState) -> DagExecutionState:
                 changed = True
                 continue
 
-            all_succeeded = all(
-                state.get_status(dep_id) == "succeeded" for dep_id in task.depends_on
+            if not all(state.get_status(dep_id) in TERMINAL_STATUSES for dep_id in task.depends_on):
+                continue
+
+            skipped_deps = tuple(
+                dep_id
+                for dep_id in task.depends_on
+                if state.get_status(dep_id) == "skipped"
             )
-            if all_succeeded:
-                state = transition_task(state, task.task_id, "ready")
+            if skipped_deps:
+                state = transition_task(
+                    state,
+                    task.task_id,
+                    "skipped",
+                    summary=(
+                        f"Skipped because prerequisite task(s) "
+                        f"{', '.join(skipped_deps)} were skipped."
+                    ),
+                )
                 changed = True
+                continue
+
+            missing_results = tuple(
+                dep_id
+                for dep_id in task.depends_on
+                if state.get_result(dep_id) is None
+            )
+            if missing_results:
+                state = transition_task(state, task.task_id, "ready")
+                state = transition_task(state, task.task_id, "running")
+                state = transition_task(
+                    state,
+                    task.task_id,
+                    "failed",
+                    safe_error_code=INTERNAL_FAILURE_CODE,
+                    summary=(
+                        f"Missing dependency result for completed task(s) "
+                        f"{', '.join(missing_results)}."
+                    ),
+                )
+                changed = True
+                continue
+
+            outcome, reason = _evaluate_task_condition(task, state)
+            if outcome == "satisfied":
+                state = transition_task(state, task.task_id, "ready")
+            elif outcome == "not_satisfied":
+                state = transition_task(
+                    state,
+                    task.task_id,
+                    "skipped",
+                    summary=reason
+                    or f"Task '{task.task_id}' skipped because condition was not satisfied.",
+                )
+            else:
+                state = transition_task(state, task.task_id, "ready")
+                state = transition_task(state, task.task_id, "running")
+                state = transition_task(
+                    state,
+                    task.task_id,
+                    "failed",
+                    safe_error_code=CONDITION_EVALUATION_ERROR_CODE,
+                    summary=reason
+                    or f"Task '{task.task_id}' failed condition evaluation.",
+                )
+            changed = True
 
     return state
 
@@ -285,32 +497,58 @@ class DagScheduler:
         # Build dependency summaries only from successful direct dependencies,
         # respecting individual bounds, aggregate limit, and maximum count.
         dep_summaries: list[str] = []
+        dep_structured: list[DependencyStructuredOutput] = []
         remaining_budget = MAX_TOTAL_DEPENDENCY_CHARACTERS
+        structured_payload_so_far: list[dict[str, object]] = []
 
         for dep_id in planned_task.depends_on:
-            if len(dep_summaries) >= MAX_DEPENDENCY_SUMMARIES:
-                break
-            if remaining_budget <= 0:
-                break
-
             dep_res = state.get_result(dep_id)
-            if dep_res is None or dep_res.status != "succeeded" or not dep_res.summary:
+            if dep_res is None or dep_res.status != "succeeded":
                 continue
 
-            prefix = f"[{dep_id}] "
-            prefix_len = len(prefix)
-            if remaining_budget <= prefix_len:
-                break
+            if (
+                dep_res.summary
+                and len(dep_summaries) < MAX_DEPENDENCY_SUMMARIES
+                and remaining_budget > 0
+            ):
+                prefix = f"[{dep_id}] "
+                prefix_len = len(prefix)
+                if remaining_budget > prefix_len:
+                    max_item_len = min(MAX_DEPENDENCY_SUMMARY_CHARACTERS, remaining_budget)
+                    max_content_len = max_item_len - prefix_len
+                    if max_content_len > 0:
+                        content = dep_res.summary[:max_content_len]
+                        item = f"{prefix}{content}"
+                        dep_summaries.append(item)
+                        remaining_budget -= len(item)
 
-            max_item_len = min(MAX_DEPENDENCY_SUMMARY_CHARACTERS, remaining_budget)
-            max_content_len = max_item_len - prefix_len
-            if max_content_len <= 0:
-                break
-
-            content = dep_res.summary[:max_content_len]
-            item = f"{prefix}{content}"
-            dep_summaries.append(item)
-            remaining_budget -= len(item)
+            if (
+                dep_res.structured_outputs
+                and len(dep_structured) < MAX_DEPENDENCY_SUMMARIES
+            ):
+                accepted_records: list[dict[str, object]] = []
+                for raw_rec in dep_res.structured_outputs[:MAX_DEPENDENCY_STRUCTURED_ITEMS]:
+                    candidate_records = [*accepted_records, dict(raw_rec)]
+                    candidate_payload = [
+                        *structured_payload_so_far,
+                        {"task_id": dep_id, "records": candidate_records},
+                    ]
+                    serialized_len = len(
+                        json.dumps(candidate_payload, separators=(",", ":"), sort_keys=True)
+                    )
+                    if serialized_len > MAX_DEPENDENCY_STRUCTURED_CHARACTERS:
+                        break
+                    accepted_records = candidate_records
+                if accepted_records:
+                    structured_payload_so_far.append(
+                        {"task_id": dep_id, "records": accepted_records}
+                    )
+                    dep_structured.append(
+                        DependencyStructuredOutput(
+                            task_id=dep_id,
+                            records=tuple(accepted_records),
+                        )
+                    )
 
         task_request = SpecialistTaskRequest(
             task_id=planned_task.task_id,
@@ -318,6 +556,7 @@ class DagScheduler:
             objective=planned_task.objective,
             expected_outputs=planned_task.expected_outputs,
             dependency_summaries=tuple(dep_summaries),
+            dependency_structured_outputs=tuple(dep_structured),
             user_context=user_context,
         )
 
