@@ -71,9 +71,19 @@ Rules:
 - Set disposition to "ready" when you can propose 1 to 10 tasks.
 - Each task_id must be alphanumeric/underscore/hyphen (e.g., "task_1", "task_2").
 - Minimize unnecessary tasks; avoid duplicate or redundant tasks for simple requests.
-- Decompose genuinely dependent multi-step workflows into separate tasks connected by
-  depends_on when a later step requires exact identifiers or details from an earlier tool call
-  (for example: list_invoices -> get_invoice_details -> issue_refund).
+- Decompose genuinely dependent multi-step workflows (within one specialist OR across multiple
+  specialists) into separate tasks connected by depends_on when a later step requires exact
+  identifiers or details from an earlier tool call (for example:
+  list_invoices -> get_invoice_details -> issue_refund,
+  list_invoices -> get_invoice_details,
+  search_tickets -> get_ticket_details -> get_ticket_messages,
+  search_tickets -> update_ticket_status,
+  search_customers -> get_customer_profile -> list_invoices).
+- When the user asks about their "latest" or "most recent" invoice or ticket without providing an
+  exact UUID (or when prior conversation lacks exact timestamps/IDs), plan a lookup task first
+  (e.g., list_invoices or search_tickets, which return newest-first) and a dependent task
+  (depends_on=["task_1"], condition kind="non_empty_output") to inspect details or execute the
+  requested follow-up on the resolved record.
 - You may attach an optional typed condition to a dependent task when it should only run if an
   upstream task produced non-empty results (kind="non_empty_output") or confirmed refund
   eligibility (kind="refund_eligible").

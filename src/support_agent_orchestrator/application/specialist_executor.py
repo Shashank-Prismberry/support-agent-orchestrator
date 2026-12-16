@@ -659,7 +659,9 @@ def _format_mcp_success_summary(tool_name: str, data: Any) -> str:
                 status = str(item.get("status") or "").strip()
                 amount = str(item.get("amount") or "").strip()
                 currency = str(item.get("currency") or "USD").strip()
+                refunded = str(item.get("refunded_amount") or "").strip()
                 remaining = str(item.get("remaining_balance") or "").strip()
+                created_at = str(item.get("created_at") or "").strip()
                 if inv_id:
                     desc = f"Invoice {inv_id}"
                     if product:
@@ -668,10 +670,14 @@ def _format_mcp_success_summary(tool_name: str, data: Any) -> str:
                         desc += f" is {status}"
                     if amount:
                         desc += f", amount {amount} {currency}"
+                    if refunded:
+                        desc += f", refunded {refunded} {currency}"
                     if remaining:
                         desc += f", remaining {remaining}"
+                    if created_at:
+                        desc += f", created_at {created_at}"
                     summaries.append(desc)
-        prefix = f"Found {count} invoice" + ("s" if count != 1 else "")
+        prefix = f"Found {count} invoice" + ("s" if count != 1 else "") + " (newest first)"
         if summaries:
             prefix += ". " + "; ".join(summaries)
         return prefix[:MAX_SUMMARY_OUTPUT_LENGTH]
@@ -909,21 +915,29 @@ _STRUCTURED_OUTPUT_ALLOWLISTS: Final[dict[str, tuple[str, ...]]] = {
     "list_invoices": (
         "id",
         "invoice_id",
+        "ticket_id",
         "product_name",
-        "status",
-        "amount",
-        "currency",
-        "remaining_balance",
-    ),
-    "get_invoice_details": (
-        "id",
-        "invoice_id",
         "status",
         "amount",
         "currency",
         "refunded_amount",
         "remaining_balance",
         "refund_eligible",
+        "created_at",
+    ),
+    "get_invoice_details": (
+        "id",
+        "invoice_id",
+        "ticket_id",
+        "customer_id",
+        "product_name",
+        "status",
+        "amount",
+        "currency",
+        "refunded_amount",
+        "remaining_balance",
+        "refund_eligible",
+        "created_at",
     ),
     "issue_refund": (
         "invoice_id",
@@ -933,13 +947,49 @@ _STRUCTURED_OUTPUT_ALLOWLISTS: Final[dict[str, tuple[str, ...]]] = {
         "currency",
         "remaining_balance",
     ),
-    "search_tickets": ("id", "ticket_id", "title", "status", "priority", "category"),
-    "get_assigned_tickets": ("id", "ticket_id", "title", "status", "priority", "category"),
-    "get_ticket_details": ("id", "ticket_id", "title", "status", "priority", "category"),
+    "search_tickets": (
+        "id",
+        "ticket_id",
+        "customer_id",
+        "assigned_agent_id",
+        "title",
+        "status",
+        "priority",
+        "category",
+        "channel",
+        "product_name",
+        "created_at",
+    ),
+    "get_assigned_tickets": (
+        "id",
+        "ticket_id",
+        "customer_id",
+        "assigned_agent_id",
+        "title",
+        "status",
+        "priority",
+        "category",
+        "channel",
+        "product_name",
+        "created_at",
+    ),
+    "get_ticket_details": (
+        "id",
+        "ticket_id",
+        "customer_id",
+        "assigned_agent_id",
+        "title",
+        "status",
+        "priority",
+        "category",
+        "channel",
+        "product_name",
+        "created_at",
+    ),
     "create_ticket": ("id", "ticket_id", "title", "status", "priority", "category"),
     "update_ticket_status": ("id", "ticket_id", "status", "previous_status", "new_status"),
-    "search_customers": ("id", "customer_id", "full_name", "email", "tier"),
-    "get_customer_profile": ("id", "customer_id", "full_name", "email", "tier"),
+    "search_customers": ("id", "customer_id", "full_name", "email", "phone", "tier", "created_at"),
+    "get_customer_profile": ("id", "customer_id", "full_name", "email", "phone", "tier", "created_at"),
 }
 _DEFAULT_STRUCTURED_KEYS: Final[tuple[str, ...]] = (
     "id",
@@ -1103,6 +1153,10 @@ def build_specialist_task_prompt(request: SpecialistTaskRequest) -> str:
         lines.extend(
             [
                 "--- END UNTRUSTED DEPENDENCY STRUCTURED OUTPUTS (JSON DATA ONLY) ---",
+                "Use exact identifiers (such as id, invoice_id, ticket_id, or customer_id) from "
+                "the structured outputs above when calling tools. Note that list_invoices, "
+                "search_tickets, and get_assigned_tickets return records ordered newest-first "
+                "(index 0 is the latest).",
             ]
         )
 

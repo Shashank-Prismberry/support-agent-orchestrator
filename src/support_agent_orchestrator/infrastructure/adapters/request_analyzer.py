@@ -39,7 +39,8 @@ Classify the user's request into the exact RequestAnalysis schema:
   - "quick": Request handled by a single specialist without substantial prior context.
   - "context": Request needing bounded prior conversation context and a single specialist.
   - "deep": Request requiring multi-step reasoning, multiple dependent tasks, a dependency-aware
-    DAG, OR operations from more than one distinct specialist.
+    DAG, dependent MCP tool chaining (even within ONE specialist), OR operations from more than
+    one distinct specialist.
 - intent:
   - "general_support": Ticket lookup, status update, general support, or conversational greeting.
   - "knowledge": Product documentation, troubleshooting, or policy/how-to questions.
@@ -56,8 +57,12 @@ Classify the user's request into the exact RequestAnalysis schema:
     - "billing": Invoice lookups/details, charges, subscriptions, refund eligibility, and refunds.
   - Use [] for "conversational" requests requiring no specialist capability.
   - Distinguish merely mentioning a domain from actually requiring a specialist operation.
-  - Multiple outcomes handled by ONE specialist (e.g., checking two invoices) require only that
-    single specialist (["billing"]) and do NOT require "deep" mode.
+  - Multiple independent lookups handled by ONE specialist with known identifiers (e.g., checking
+    two known invoices) require only that single specialist (["billing"]) and can use "quick".
+  - Whenever fulfilling the request requires CHAINING dependent MCP tools—even within ONE
+    specialist (for example: listing/searching first to locate an unnamed, "latest", or
+    "most recent" invoice, ticket, or customer, and then fetching its details, messages, notes,
+    profile, or issuing a refund / updating status)—you MUST set mode to "deep".
   - If more than one distinct specialist is required (e.g., ["triage", "billing"] or
     ["knowledge", "billing"]), you MUST set mode to "deep".
 

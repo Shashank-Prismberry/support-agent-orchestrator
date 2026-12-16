@@ -131,6 +131,7 @@ def build_production_orchestration_graph(
     mcp_client: Any = None,
     checkpointer: BaseCheckpointSaver | None = None,
     knowledge_service: KnowledgeRetrievalService | None = None,
+    specialist_max_tool_steps: int = 1,
 ) -> OrchestrationGraph:
     """Wire all production Groq/LangChain adapters and MCP client into the orchestration graph.
 
@@ -177,6 +178,7 @@ def build_production_orchestration_graph(
             billing=billing_gen,
             task_executor=dispatcher,
             knowledge_service=resolved_knowledge_service,
+            max_tool_steps=specialist_max_tool_steps,
         ),
         dag_scheduler=DagScheduler(dispatcher, settings=resolved_settings),
         result_aggregator=AggregationService(),
@@ -197,6 +199,7 @@ async def production_orchestration_lifespan(
     knowledge_service: KnowledgeRetrievalService | None = None,
     enable_checkpointing: bool = True,
     setup_checkpointer: bool = True,
+    specialist_max_tool_steps: int = 4,
 ) -> AsyncIterator[OrchestrationGraph]:
     """Manage ProductionMCPClient and PostgreSQL checkpointer lifecycles."""
     client = mcp_client
@@ -218,6 +221,7 @@ async def production_orchestration_lifespan(
                 mcp_client=connected_client,
                 checkpointer=checkpointer,
                 knowledge_service=knowledge_service,
+                specialist_max_tool_steps=specialist_max_tool_steps,
             )
         else:
             async with postgres_checkpointer_lifespan(
@@ -231,6 +235,7 @@ async def production_orchestration_lifespan(
                     mcp_client=connected_client,
                     checkpointer=pg_checkpointer,
                     knowledge_service=knowledge_service,
+                    specialist_max_tool_steps=specialist_max_tool_steps,
                 )
 
 
