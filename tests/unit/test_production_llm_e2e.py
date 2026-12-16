@@ -1144,8 +1144,8 @@ async def test_lifespan_discovers_tools_then_closes_the_client():
 
 
 async def test_lifespan_without_configuration_fails_clearly(monkeypatch):
-    monkeypatch.delenv("MCP_BASE_URL", raising=False)
-    monkeypatch.delenv("MCP_INTERNAL_SERVICE_KEY", raising=False)
+    monkeypatch.setenv("MCP_BASE_URL", "")
+    monkeypatch.setenv("MCP_INTERNAL_SERVICE_KEY", "")
     model = ProductionFakeChatModel({})
 
     with pytest.raises(MCPConfigurationError, match="MCP_BASE_URL"):

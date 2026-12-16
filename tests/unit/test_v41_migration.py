@@ -250,11 +250,15 @@ def test_settings_defaults_and_fail_closed_worker_validation() -> None:
     with pytest.raises(ValueError, match="REDIS_LOCK_RENEW_INTERVAL_SECONDS"):
         Settings(
             _env_file=None,
+            database_url="postgresql+asyncpg://u:p@localhost:5434/orchestrator_test_db",
             redis_job_lock_ttl_seconds=60,
             redis_lock_renew_interval_seconds=60,
         )
 
-    incomplete = Settings(_env_file=None)
+    incomplete = Settings(
+        _env_file=None,
+        database_url="postgresql+asyncpg://u:p@localhost:5434/orchestrator_test_db",
+    )
     with pytest.raises(ValueError, match="must be configured"):
         incomplete.validate_production_worker_settings()
 

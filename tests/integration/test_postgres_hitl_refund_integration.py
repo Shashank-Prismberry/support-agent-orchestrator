@@ -11,7 +11,6 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from sqlalchemy import delete, select, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -47,6 +46,11 @@ from support_agent_orchestrator.ports.mcp import MCPToolClient
 from support_agent_orchestrator.ports.memory import ExecutionTransitionError
 from support_agent_orchestrator.ports.planning import Planner, PlanningInput
 from support_agent_orchestrator.ports.routing import SupervisorRouter
+from tests.pg_safety import (
+    UnsafeTestDatabaseError,
+    cleanup_checkpoints_for_threads,
+    validate_test_database_url,
+)
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 ORG_A_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -65,13 +69,13 @@ async def pg_hitl() -> AsyncIterator[
         async_sessionmaker[AsyncSession], RequestAcceptanceService, PostgresSessionMemoryRepository
     ]
 ]:
-    assert TEST_DATABASE_URL is not None
-    url = make_url(TEST_DATABASE_URL)
-    if url.drivername != "postgresql+asyncpg" or url.database != "orchestrator_test_db":
-        pytest.fail("HITL integration tests require TEST_DATABASE_URL=orchestrator_test_db")
+    try:
+        safe_url = validate_test_database_url(TEST_DATABASE_URL)
+    except UnsafeTestDatabaseError as exc:
+        pytest.fail(str(exc))
 
     engine: AsyncEngine = create_async_engine(
-        TEST_DATABASE_URL,
+        safe_url,
         pool_pre_ping=True,
         connect_args={"server_settings": {"search_path": "orchestrator"}},
     )
@@ -132,8 +136,16 @@ async def test_postgres_hitl_interrupt_concurrent_claim_and_resume(
         async def discover_tools(self):
             return ()
 
-        async def call_tool(self, name: str, arguments: dict[str, object], *, auth_token: str):
-            self.calls.append((name, dict(arguments)))
+        async def call_tool(
+            self,
+            name: str,
+            arguments: dict[str, object] | None = None,
+            *,
+            user_context: TrustedUserContext,
+            idempotency_key: str | None = None,
+        ):
+            args = dict(arguments or {})
+            self.calls.append((name, args))
 
             class _Res:
                 success = True
@@ -141,7 +153,7 @@ async def test_postgres_hitl_interrupt_concurrent_claim_and_resume(
                 error = None
                 data = {
                     "invoice_id": str(INVOICE_ID),
-                    "amount": str(arguments.get("amount")),
+                    "amount": str(args.get("amount")),
                     "status": "refunded",
                 }
 
@@ -279,6 +291,7 @@ async def test_postgres_hitl_interrupt_concurrent_claim_and_resume(
             assert secret_token not in serialized
             assert "jwt-alice" not in serialized
     finally:
+        await cleanup_checkpoints_for_threads(session_factory, [thread_id])
         await _cleanup_conversation(session_factory, conv_id)
 
 

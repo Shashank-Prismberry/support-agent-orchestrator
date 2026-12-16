@@ -10,7 +10,6 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 from sqlalchemy import delete, insert, text
-from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -24,6 +23,7 @@ from support_agent_orchestrator.infrastructure.account_memory import (
     PostgresAccountMemoryRepository,
     account_preferences,
 )
+from tests.pg_safety import UnsafeTestDatabaseError, validate_test_database_url
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 ORG_A_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -42,19 +42,13 @@ pytestmark = pytest.mark.skipif(
 async def pg_account_memory() -> AsyncIterator[
     tuple[async_sessionmaker[AsyncSession], PostgresAccountMemoryRepository]
 ]:
-    assert TEST_DATABASE_URL is not None
-    url = make_url(TEST_DATABASE_URL)
-    if url.drivername != "postgresql+asyncpg" or url.database not in {
-        "orchestrator_db",
-        "orchestrator_test_db",
-    }:
-        pytest.fail(
-            "TEST_DATABASE_URL must target orchestrator_db or orchestrator_test_db "
-            "using postgresql+asyncpg"
-        )
+    try:
+        safe_url = validate_test_database_url(TEST_DATABASE_URL)
+    except UnsafeTestDatabaseError as exc:
+        pytest.fail(str(exc))
 
     engine: AsyncEngine = create_async_engine(
-        TEST_DATABASE_URL,
+        safe_url,
         pool_pre_ping=True,
         connect_args={"server_settings": {"search_path": "orchestrator"}},
     )

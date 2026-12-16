@@ -1,0 +1,24 @@
+# Dedicated local-only PostgreSQL test infrastructure for support-agent-orchestrator.
+# Never references AWS RDS or shares ports/volumes with development containers.
+
+services:
+  orchestrator-postgres-test:
+    image: postgres:16-alpine
+    container_name: support_ai_orchestrator_postgres_test
+    environment:
+      POSTGRES_USER: orchestrator_user
+      POSTGRES_PASSWORD: orchestrator_test_pass
+      POSTGRES_DB: orchestrator_test_db
+    ports:
+      - "5434:5432"
+    volumes:
+      - orchestrator_test_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U orchestrator_user -d orchestrator_test_db"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: "no"
+
+volumes:
+  orchestrator_test_pgdata:

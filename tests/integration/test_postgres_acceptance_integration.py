@@ -8,7 +8,6 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from sqlalchemy import delete, event, func, insert, select, text, update
-from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -29,6 +28,7 @@ from support_agent_orchestrator.infrastructure.acceptance_tables import (
     idempotency_records,
     session_messages,
 )
+from tests.pg_safety import UnsafeTestDatabaseError, validate_test_database_url
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 ORG_A_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -46,19 +46,13 @@ pytestmark = pytest.mark.skipif(
 async def postgres_acceptor() -> AsyncIterator[
     tuple[AsyncEngine, async_sessionmaker[AsyncSession], PostgresAtomicRequestAcceptor]
 ]:
-    assert TEST_DATABASE_URL is not None
-    url = make_url(TEST_DATABASE_URL)
-    if url.drivername != "postgresql+asyncpg" or url.database not in {
-        "orchestrator_db",
-        "orchestrator_test_db",
-    }:
-        pytest.fail(
-            "TEST_DATABASE_URL must target orchestrator_db or orchestrator_test_db "
-            "using postgresql+asyncpg"
-        )
+    try:
+        safe_url = validate_test_database_url(TEST_DATABASE_URL)
+    except UnsafeTestDatabaseError as exc:
+        pytest.fail(str(exc))
 
     engine = create_async_engine(
-        TEST_DATABASE_URL,
+        safe_url,
         pool_pre_ping=True,
         connect_args={"server_settings": {"search_path": "orchestrator"}},
     )
@@ -71,10 +65,7 @@ async def postgres_acceptor() -> AsyncIterator[
                     "WHERE schema_name = 'orchestrator')"
                 )
             )
-            if (
-                database_name not in {"orchestrator_db", "orchestrator_test_db"}
-                or not schema_exists
-            ):
+            if database_name != "orchestrator_test_db" or not schema_exists:
                 pytest.fail("The configured PostgreSQL test database/schema is not provisioned")
             table_count = await connection.scalar(
                 text(

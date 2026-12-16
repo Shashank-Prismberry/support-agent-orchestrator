@@ -1,13 +1,21 @@
+import os
 from pathlib import Path
 from uuid import UUID
 
 import pytest
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from langchain_core.messages import HumanMessage
 
 from support_agent_orchestrator.domain.context import TrustedUserContext
 
-load_dotenv(Path(__file__).resolve().parents[1] / ".env", override=False)
+# Propagate ONLY TEST_DATABASE_URL from .env when not already set in the environment;
+# never inject production/dev DATABASE_URL, MCP_BASE_URL, REDIS_URL, or API keys into unit tests.
+if "TEST_DATABASE_URL" not in os.environ:
+    _root_test_db_url = dotenv_values(Path(__file__).resolve().parents[1] / ".env").get(
+        "TEST_DATABASE_URL"
+    )
+    if _root_test_db_url:
+        os.environ["TEST_DATABASE_URL"] = _root_test_db_url
 
 
 @pytest.fixture

@@ -11,7 +11,6 @@ import pytest
 import pytest_asyncio
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import delete, text, update
-from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -45,6 +44,11 @@ from support_agent_orchestrator.ports.analysis import RequestAnalysisInput, Requ
 from support_agent_orchestrator.ports.memory import StaleLeaseError
 from support_agent_orchestrator.ports.planning import Planner, PlanningInput
 from support_agent_orchestrator.ports.routing import SupervisorRouter
+from tests.pg_safety import (
+    UnsafeTestDatabaseError,
+    cleanup_checkpoints_for_threads,
+    validate_test_database_url,
+)
 
 TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 ORG_A_ID = UUID("11111111-1111-1111-1111-111111111111")
@@ -63,15 +67,13 @@ async def pg_env() -> AsyncIterator[
         async_sessionmaker[AsyncSession], RequestAcceptanceService, PostgresSessionMemoryRepository
     ]
 ]:
-    assert TEST_DATABASE_URL is not None
-    url = make_url(TEST_DATABASE_URL)
-    if url.drivername != "postgresql+asyncpg" or url.database != "orchestrator_test_db":
-        pytest.fail(
-            "Checkpointing integration tests require TEST_DATABASE_URL=orchestrator_test_db"
-        )
+    try:
+        safe_url = validate_test_database_url(TEST_DATABASE_URL)
+    except UnsafeTestDatabaseError as exc:
+        pytest.fail(str(exc))
 
     engine: AsyncEngine = create_async_engine(
-        TEST_DATABASE_URL,
+        safe_url,
         pool_pre_ping=True,
         connect_args={"server_settings": {"search_path": "orchestrator"}},
     )
@@ -148,46 +150,52 @@ async def test_postgres_checkpointer_persists_and_restores_across_instances(
     thread_a = derive_thread_id(scope_a)
     thread_b = derive_thread_id(scope_b)
 
-    async with postgres_checkpointer_lifespan(database_url=TEST_DATABASE_URL) as saver1:
-        graph = build_orchestration_graph(
-            router=_Router(),
-            analyzer=_Analyzer(),
-            planning_service=PlanningService(_Planner()),
-            conversational_generator=gen,
-            specialists=build_specialist_nodes(
-                triage=gen, knowledge=gen, billing=gen, task_executor=dispatcher
-            ),
-            dag_scheduler=DagScheduler(dispatcher),
-            result_aggregator=AggregationService(),
-            checkpointer=saver1,
-        )
-        await graph.ainvoke(
-            create_internal_graph_input(
-                user_context=_user_context(ORG_A_ID),
-                messages=[HumanMessage(content="Hello")],
-                thread_id=thread_a,
+    try:
+        async with postgres_checkpointer_lifespan(database_url=TEST_DATABASE_URL) as saver1:
+            graph = build_orchestration_graph(
+                router=_Router(),
+                analyzer=_Analyzer(),
+                planning_service=PlanningService(_Planner()),
+                conversational_generator=gen,
+                specialists=build_specialist_nodes(
+                    triage=gen, knowledge=gen, billing=gen, task_executor=dispatcher
+                ),
+                dag_scheduler=DagScheduler(dispatcher),
+                result_aggregator=AggregationService(),
+                checkpointer=saver1,
             )
-        )
+            await graph.ainvoke(
+                create_internal_graph_input(
+                    user_context=_user_context(ORG_A_ID),
+                    messages=[HumanMessage(content="Hello")],
+                    thread_id=thread_a,
+                )
+            )
 
-    # Verify tables exist in orchestrator schema and a new checkpointer instance restores state
-    async with session_factory() as session:
-        for tbl in (
-            "checkpoint_migrations",
-            "checkpoints",
-            "checkpoint_blobs",
-            "checkpoint_writes",
-        ):
-            exists = await session.scalar(text(f"SELECT to_regclass('orchestrator.{tbl}')"))
-            assert exists is not None
+        # Verify tables exist in orchestrator schema and a new checkpointer instance restores state
+        async with session_factory() as session:
+            for tbl in (
+                "checkpoint_migrations",
+                "checkpoints",
+                "checkpoint_blobs",
+                "checkpoint_writes",
+            ):
+                exists = await session.scalar(text(f"SELECT to_regclass('orchestrator.{tbl}')"))
+                assert exists is not None
 
-    async with postgres_checkpointer_lifespan(
-        database_url=TEST_DATABASE_URL, setup=False
-    ) as saver2:
-        restored_a = await saver2.aget_tuple({"configurable": {"thread_id": thread_a}})
-        restored_b = await saver2.aget_tuple({"configurable": {"thread_id": thread_b}})
-        assert restored_a is not None
-        assert restored_a.checkpoint["channel_values"]["messages"][-1].content == "Checkpoint reply"
-        assert restored_b is None
+        async with postgres_checkpointer_lifespan(
+            database_url=TEST_DATABASE_URL, setup=False
+        ) as saver2:
+            restored_a = await saver2.aget_tuple({"configurable": {"thread_id": thread_a}})
+            restored_b = await saver2.aget_tuple({"configurable": {"thread_id": thread_b}})
+            assert restored_a is not None
+            assert (
+                restored_a.checkpoint["channel_values"]["messages"][-1].content
+                == "Checkpoint reply"
+            )
+            assert restored_b is None
+    finally:
+        await cleanup_checkpoints_for_threads(session_factory, [thread_a, thread_b])
 
 
 async def test_execution_recovery_respects_active_lease_and_unblocks_abandoned_runs(
@@ -376,32 +384,35 @@ async def test_postgres_graph_instance_resumes_from_interrupted_checkpoint(
         sg.add_edge("n2", END)
         return sg.compile(checkpointer=saver)
 
-    async with postgres_checkpointer_lifespan(database_url=TEST_DATABASE_URL) as saver1:
-        c1 = _build_test_graph(saver1)
-        await c1.ainvoke(
-            {
-                "messages": [HumanMessage(content="Refund")],
-                "user_context": _user_context(ORG_A_ID),
-                "active_agent": None,
-                "approval_status": "not_required",
-                "analyzed_request": AnalyzedRequest(
-                    request=RequestAnalysisInput(current_request="Refund"),
-                    analysis=RequestAnalysis(
-                        mode="quick", intent="billing", requested_outcomes=("refund",)
+    try:
+        async with postgres_checkpointer_lifespan(database_url=TEST_DATABASE_URL) as saver1:
+            c1 = _build_test_graph(saver1)
+            await c1.ainvoke(
+                {
+                    "messages": [HumanMessage(content="Refund")],
+                    "user_context": _user_context(ORG_A_ID),
+                    "active_agent": None,
+                    "approval_status": "not_required",
+                    "analyzed_request": AnalyzedRequest(
+                        request=RequestAnalysisInput(current_request="Refund"),
+                        analysis=RequestAnalysis(
+                            mode="quick", intent="billing", requested_outcomes=("refund",)
+                        ),
                     ),
-                ),
-                "planning_result": None,
-            },
-            config={"configurable": {"thread_id": thread_id}},
-        )
-    assert executed == ["n1", "n2"]
+                    "planning_result": None,
+                },
+                config={"configurable": {"thread_id": thread_id}},
+            )
+        assert executed == ["n1", "n2"]
 
-    async with postgres_checkpointer_lifespan(
-        database_url=TEST_DATABASE_URL, setup=False
-    ) as saver2:
-        g2 = OrchestrationGraph(_build_test_graph(saver2), has_checkpointer=True)
-        snap = await g2.aget_state(thread_id=thread_id)
-        assert snap.next == ("n2",)
-        resumed = await g2.aresume(thread_id=thread_id, resume_value="ok")
-        assert resumed.state["messages"][-1].content == "Approved:ok"
-        assert executed == ["n1", "n2", "n2"]
+        async with postgres_checkpointer_lifespan(
+            database_url=TEST_DATABASE_URL, setup=False
+        ) as saver2:
+            g2 = OrchestrationGraph(_build_test_graph(saver2), has_checkpointer=True)
+            snap = await g2.aget_state(thread_id=thread_id)
+            assert snap.next == ("n2",)
+            resumed = await g2.aresume(thread_id=thread_id, resume_value="ok")
+            assert resumed.state["messages"][-1].content == "Approved:ok"
+            assert executed == ["n1", "n2", "n2"]
+    finally:
+        await cleanup_checkpoints_for_threads(pg_env[0], [thread_id])
