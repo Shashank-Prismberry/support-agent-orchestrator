@@ -193,7 +193,12 @@ def build_synthesis_system_instruction() -> str:
         "11. Distinguish 'skipped' tasks from 'succeeded' and 'failed' tasks: never claim a "
         "skipped task (such as a skipped refund) was executed or completed, and clearly state "
         "when a lookup returned an empty result (Empty Result: true) or when an operation was "
-        "skipped due to ineligibility or prior completion."
+        "skipped due to ineligibility or prior completion.\n"
+        "12. Distinguish APPROVAL_REJECTED (human approver rejected; refund not processed), "
+        "APPROVAL_EXPIRED (approval expired; refund not processed), REQUIRES_APPROVAL (awaiting "
+        "approval), and uncertain/unavailable refund outcomes (TASK_TIMEOUT, SERVICE_UNAVAILABLE, "
+        "PROVIDER_FAILURE, CONFLICT) requiring reconciliation. Never claim a refund succeeded "
+        "merely because approval was granted."
     )
 
 

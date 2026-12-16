@@ -1,13 +1,14 @@
 """Central LangGraph construction for AGT-1.1."""
 
+import json
 from collections.abc import Callable, Mapping
-from typing import Literal
+from typing import Any, Literal
 
 from langchain_core.messages import AIMessage, HumanMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command, StateSnapshot
+from langgraph.types import Command, StateSnapshot, interrupt
 
 from support_agent_orchestrator.application.aggregation import AggregationService
 from support_agent_orchestrator.application.conversational import generate_conversational_response
@@ -21,15 +22,22 @@ from support_agent_orchestrator.application.response_synthesis import (
     ResponseSynthesizer,
 )
 from support_agent_orchestrator.application.scheduler import DagScheduler
-from support_agent_orchestrator.application.specialists import SpecialistNode
+from support_agent_orchestrator.application.specialists import (
+    SpecialistExecutionError,
+    SpecialistNode,
+)
 from support_agent_orchestrator.application.supervisor import (
     InvalidTrustedContextError,
     Supervisor,
 )
 from support_agent_orchestrator.domain.account_memory import AccountPreference
 from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
-from support_agent_orchestrator.domain.context import ConversationChannel
-from support_agent_orchestrator.domain.execution import DagExecutionState, TaskResult
+from support_agent_orchestrator.domain.context import ConversationChannel, TrustedUserContext
+from support_agent_orchestrator.domain.execution import (
+    DagExecutionState,
+    PendingApprovalOperation,
+    TaskResult,
+)
 from support_agent_orchestrator.domain.input import (
     InternalGraphInput,
     InvalidInternalGraphInputError,
@@ -122,6 +130,12 @@ class OrchestrationGraph:
     @staticmethod
     def _build_workflow_result(result: Mapping[str, object]) -> WorkflowResult:
         public_state = {key: result[key] for key in AgentState.__annotations__}
+        raw_dag = result.get("dag_execution_state")
+        coerced_dag = (
+            _coerce_dag_state(raw_dag)
+            if isinstance(raw_dag, (DagExecutionState, Mapping))
+            else raw_dag
+        )
         interrupts = result.get("__interrupt__")
         if isinstance(interrupts, (list, tuple)) and interrupts:
             first = interrupts[0]
@@ -131,19 +145,19 @@ class OrchestrationGraph:
             return WorkflowResult(
                 state=public_state,
                 disposition="waiting_for_approval",
-                dag_execution=result.get("dag_execution_state"),
+                dag_execution=coerced_dag,
                 aggregated_outcome=result.get("aggregated_outcome"),
                 last_task_result=result.get("last_task_result"),
                 interrupt_payload=interrupt_payload,
             )
-        planning_result = result.get("planning_result")
+        planning_result = _coerce_planning_result(result.get("planning_result"))
         if isinstance(planning_result, PlanningResult):
             return WorkflowResult(
                 state=public_state,
                 disposition=planning_result.disposition,
                 plan=planning_result.plan,
                 clarification_question=planning_result.clarification_question,
-                dag_execution=result.get("dag_execution_state"),
+                dag_execution=coerced_dag,
                 aggregated_outcome=result.get("aggregated_outcome"),
                 last_task_result=result.get("last_task_result"),
             )
@@ -217,9 +231,14 @@ def build_orchestration_graph(
     graph = StateGraph(_WorkflowState)
     analysis_service = RequestAnalysisService(analyzer)
     supervisor = Supervisor(router)
+    has_checkpointer = checkpointer is not None
     graph.add_node("request_analyzer", _request_analyzer_node(analysis_service))
     graph.add_node("planner", _planning_node(planning_service))
-    graph.add_node("dag_executor", _dag_executor_node(dag_scheduler))
+    graph.add_node(
+        "dag_executor",
+        _dag_executor_node(dag_scheduler, pause_on_approval=has_checkpointer),
+    )
+    graph.add_node("dag_hitl_gate", _dag_hitl_gate_node(dag_scheduler))
     graph.add_node("aggregator", _aggregator_node(aggregator, synthesizer))
     graph.add_node(
         "conversational_response",
@@ -263,12 +282,30 @@ def build_orchestration_graph(
     graph.add_edge("triage", END)
     graph.add_edge("knowledge", END)
     graph.add_edge("billing", END)
-    graph.add_edge("dag_executor", "aggregator")
+    if has_checkpointer:
+        graph.add_conditional_edges(
+            "dag_executor",
+            _dag_executor_route,
+            {
+                "dag_hitl_gate": "dag_hitl_gate",
+                "aggregator": "aggregator",
+            },
+        )
+        graph.add_conditional_edges(
+            "dag_hitl_gate",
+            _dag_executor_route,
+            {
+                "dag_hitl_gate": "dag_hitl_gate",
+                "aggregator": "aggregator",
+            },
+        )
+    else:
+        graph.add_edge("dag_executor", "aggregator")
     graph.add_edge("aggregator", END)
     graph.add_edge("conversational_response", END)
     return OrchestrationGraph(
         graph.compile(checkpointer=checkpointer),
-        has_checkpointer=checkpointer is not None,
+        has_checkpointer=has_checkpointer,
     )
 
 
@@ -350,6 +387,8 @@ def _planning_node(service: PlanningService) -> Callable[[_WorkflowState], objec
 
 def _dag_executor_node(
     scheduler: DagScheduler,
+    *,
+    pause_on_approval: bool = True,
 ) -> Callable[[_WorkflowState], object]:
     if not isinstance(scheduler, DagScheduler):
         raise TypeError(
@@ -366,13 +405,147 @@ def _dag_executor_node(
             )
 
         user_context = state.get("user_context")
-        dag_execution_state = await scheduler.execute_dag(
-            planning_result.plan,
-            user_context=user_context,
-        )
+        if not pause_on_approval and type(scheduler) is DagScheduler:
+            dag_execution_state = await scheduler.execute_dag(
+                planning_result.plan,
+                user_context=user_context,
+                pause_on_approval=False,
+            )
+        else:
+            dag_execution_state = await scheduler.execute_dag(
+                planning_result.plan,
+                user_context=user_context,
+            )
         return {"dag_execution_state": dag_execution_state}
 
     return execute
+
+
+def _needs_dag_rehydration(state: DagExecutionState) -> bool:
+    if isinstance(state.plan, Mapping) or isinstance(state.pending_approval, Mapping):
+        return True
+    return any(isinstance(res, Mapping) for res in state.task_results.values())
+
+
+def _coerce_dag_state(value: object) -> DagExecutionState:
+    """Reconstruct DagExecutionState cleanly after checkpoint deserialization."""
+    if isinstance(value, DagExecutionState):
+        if _needs_dag_rehydration(value):
+            raw: dict[str, Any] = {
+                "plan": (
+                    value.plan
+                    if isinstance(value.plan, Mapping)
+                    else value.plan.model_dump(mode="json")
+                ),
+                "task_statuses": dict(value.task_statuses),
+                "task_results": {
+                    k: (v if isinstance(v, Mapping) else v.model_dump(mode="json"))
+                    for k, v in value.task_results.items()
+                },
+                "pending_approval": (
+                    value.pending_approval
+                    if value.pending_approval is None or isinstance(value.pending_approval, Mapping)
+                    else value.pending_approval.model_dump(mode="json")
+                ),
+            }
+            return DagExecutionState.model_validate_json(json.dumps(raw))
+        return value
+    if isinstance(value, Mapping):
+        return DagExecutionState.model_validate_json(json.dumps(dict(value)))
+    raise ValueError("A valid DAG execution state is required")
+
+
+def _coerce_planning_result(value: object) -> object:
+    if isinstance(value, PlanningResult):
+        if isinstance(value.plan, Mapping):
+            raw = {
+                "disposition": value.disposition,
+                "plan": dict(value.plan),
+                "clarification_question": value.clarification_question,
+                "message": value.message,
+            }
+            return PlanningResult.model_validate_json(json.dumps(raw))
+        return value
+    if isinstance(value, Mapping):
+        return PlanningResult.model_validate_json(json.dumps(dict(value)))
+    return value
+
+
+def _coerce_user_context(value: object) -> TrustedUserContext | None:
+    if value is None or isinstance(value, TrustedUserContext):
+        return value
+    if isinstance(value, Mapping):
+        return TrustedUserContext.model_validate_json(json.dumps(dict(value)))
+    return None
+
+
+def _dag_hitl_gate_node(
+    scheduler: DagScheduler,
+) -> Callable[[_WorkflowState], object]:
+    async def gate(state: _WorkflowState) -> dict[str, object]:
+        dag_state = _coerce_dag_state(state.get("dag_execution_state"))
+        if dag_state.pending_approval is None:
+            raise ValueError("A pending-approval DAG execution state is required at HITL gate")
+
+        pending = (
+            dag_state.pending_approval
+            if isinstance(dag_state.pending_approval, PendingApprovalOperation)
+            else PendingApprovalOperation.model_validate(dag_state.pending_approval, strict=False)
+        )
+        user_ctx = _coerce_user_context(state.get("user_context"))
+        decision_payload = interrupt(
+            {
+                "type": "refund_approval_required",
+                "mode": "deep",
+                "task_id": pending.task_id,
+                "invoice_id": pending.invoice_id,
+                "amount": pending.amount,
+                "reason": pending.reason,
+                "idempotency_key": pending.idempotency_key,
+            }
+        )
+
+        if (
+            not isinstance(decision_payload, Mapping)
+            or decision_payload.get("decision") != "approved"
+        ):
+            updated_state = await scheduler.resume_pending_approval(
+                dag_state,
+                decision="rejected",
+                user_context=user_ctx,
+            )
+            return {
+                "dag_execution_state": updated_state,
+                "approval_status": "rejected",
+            }
+
+        from support_agent_orchestrator.application.specialist_executor import (
+            get_request_approval_token,
+        )
+
+        if get_request_approval_token() is None:
+            raise SpecialistExecutionError(
+                "Approved refund resume requires a valid approval token"
+            )
+
+        updated_state = await scheduler.resume_pending_approval(
+            dag_state,
+            decision="approved",
+            user_context=user_ctx,
+        )
+        return {
+            "dag_execution_state": updated_state,
+            "approval_status": "approved",
+        }
+
+    return gate
+
+
+def _dag_executor_route(state: _WorkflowState) -> Literal["dag_hitl_gate", "aggregator"]:
+    dag_execution_state = _coerce_dag_state(state.get("dag_execution_state"))
+    if dag_execution_state.pending_approval is not None:
+        return "dag_hitl_gate"
+    return "aggregator"
 
 
 def _aggregator_node(
@@ -380,8 +553,13 @@ def _aggregator_node(
     synthesizer: ResponseSynthesizer,
 ) -> Callable[[_WorkflowState], object]:
     async def aggregate(state: _WorkflowState) -> dict[str, object]:
-        planning_result = state.get("planning_result")
-        dag_execution_state = state.get("dag_execution_state")
+        planning_result = _coerce_planning_result(state.get("planning_result"))
+        raw_dag = state.get("dag_execution_state")
+        dag_execution_state = (
+            _coerce_dag_state(raw_dag)
+            if isinstance(raw_dag, (DagExecutionState, Mapping))
+            else raw_dag
+        )
 
         if not isinstance(planning_result, PlanningResult) or planning_result.plan is None:
             raise ValueError("A valid planning result with a plan is required for aggregation")
@@ -391,7 +569,7 @@ def _aggregator_node(
         agg_input = AggregatorInput(
             plan=planning_result.plan,
             execution_state=dag_execution_state,
-            user_context=state.get("user_context"),
+            user_context=_coerce_user_context(state.get("user_context")),
         )
         aggregated_outcome = await aggregator.aggregate(agg_input)
         response_text = await synthesizer.synthesize(

@@ -360,13 +360,10 @@ class DagScheduler:
         self,
         plan: ValidatedPlan,
         user_context: TrustedUserContext | None = None,
+        *,
+        pause_on_approval: bool = True,
     ) -> DagExecutionState:
-        """Execute a validated DAG plan to completion and return the final DagExecutionState.
-
-        Handles ready-task dispatch, bounded concurrency, worker execution,
-        failure propagation, individual task timeouts, and workflow deadlines.
-        Propagates external cancellation cooperatively.
-        """
+        """Execute a validated DAG plan to completion or HITL pause."""
         if not isinstance(plan, ValidatedPlan):
             raise TypeError(f"execute_dag requires a ValidatedPlan, got {type(plan).__name__}")
 
@@ -374,13 +371,150 @@ class DagScheduler:
         state = resolve_task_dependencies(state)
         if state.is_terminal:
             return state
+        return await self._run_execution_loop(
+            state,
+            user_context=user_context,
+            pause_on_approval=pause_on_approval,
+        )
 
+    async def continue_dag(
+        self,
+        state: DagExecutionState,
+        user_context: TrustedUserContext | None = None,
+        *,
+        pause_on_approval: bool = True,
+    ) -> DagExecutionState:
+        """Continue executing a non-terminal DagExecutionState without rerunning completed tasks."""
+        if not isinstance(state, DagExecutionState):
+            raise TypeError(
+                f"continue_dag requires a DagExecutionState, got {type(state).__name__}"
+            )
+        state = resolve_task_dependencies(state)
+        if state.is_terminal or state.pending_approval is not None:
+            return state
+        return await self._run_execution_loop(
+            state,
+            user_context=user_context,
+            pause_on_approval=pause_on_approval,
+        )
+
+    async def resume_pending_approval(
+        self,
+        state: DagExecutionState,
+        *,
+        decision: Literal["approved", "rejected"],
+        user_context: TrustedUserContext | None = None,
+        failure_code: str = "APPROVAL_REJECTED",
+        failure_summary: str | None = None,
+    ) -> DagExecutionState:
+        """Resolve a paused pending-approval task and continue remaining DAG tasks."""
+        if not isinstance(state, DagExecutionState):
+            raise TypeError("resume_pending_approval requires a DagExecutionState")
+        if state.pending_approval is None:
+            raise ValueError("DagExecutionState has no pending_approval to resume")
+
+        pending = state.pending_approval
+        if state.get_status(pending.task_id) != "waiting_for_approval":
+            raise ValueError(
+                f"Pending approval task '{pending.task_id}' is not in 'waiting_for_approval'"
+            )
+
+        planned_task = next(
+            (t for t in state.plan.tasks if t.task_id == pending.task_id),
+            None,
+        )
+        if planned_task is None:
+            raise ValueError(f"Pending approval task '{pending.task_id}' not found in plan")
+
+        if decision == "rejected":
+            state = transition_task(
+                state,
+                pending.task_id,
+                "failed",
+                safe_error_code=failure_code,
+                summary=failure_summary
+                or "The refund request was rejected and will not be processed.",
+                evidence=(),
+            )
+        else:
+            state = transition_task(state, pending.task_id, "running")
+            task_request = self._build_task_request(planned_task, state, user_context)
+            exec_approved = getattr(self._executor, "execute_approved_operation", None)
+            exec_tool = getattr(self._executor, "execute_tool_decision", None)
+            try:
+                if callable(exec_approved):
+                    raw_result = await asyncio.wait_for(
+                        exec_approved(task_request, pending),
+                        timeout=self._task_timeout_seconds,
+                    )
+                elif callable(exec_tool):
+                    args = dict(pending.arguments)
+                    args["idempotency_key"] = pending.idempotency_key
+                    raw_result = await asyncio.wait_for(
+                        exec_tool(
+                            task_request,
+                            pending.tool_name,
+                            args,
+                            operation_id=f"{pending.task_id}:{pending.tool_name}",
+                        ),
+                        timeout=self._task_timeout_seconds,
+                    )
+                else:
+                    raw_result = await asyncio.wait_for(
+                        self._executor.execute(task_request),
+                        timeout=self._task_timeout_seconds,
+                    )
+            except asyncio.CancelledError:
+                raise
+            except TimeoutError:
+                raw_result = TaskResult(
+                    task_id=planned_task.task_id,
+                    status="failed",
+                    summary=(
+                        f"Task '{planned_task.task_id}' exceeded timeout limit of "
+                        f"{self._task_timeout_seconds} seconds"
+                    ),
+                    safe_error_code=TASK_TIMEOUT_CODE,
+                    evidence=(),
+                )
+            except Exception:
+                raw_result = TaskResult(
+                    task_id=planned_task.task_id,
+                    status="failed",
+                    summary=(
+                        f"Worker encountered an unexpected error for task '{planned_task.task_id}'"
+                    ),
+                    safe_error_code=INTERNAL_FAILURE_CODE,
+                    evidence=(),
+                )
+
+            validated_result = self._validate_worker_result(planned_task.task_id, raw_result)
+            state = transition_task(
+                state,
+                planned_task.task_id,
+                validated_result.status,
+                result=validated_result,
+            )
+
+        state = resolve_task_dependencies(state)
+        if not state.is_terminal and state.pending_approval is None:
+            state = await self.continue_dag(state, user_context=user_context)
+        return state
+
+    async def _run_execution_loop(
+        self,
+        state: DagExecutionState,
+        *,
+        user_context: TrustedUserContext | None,
+        pause_on_approval: bool,
+    ) -> DagExecutionState:
+        """Run ready tasks until terminal state, HITL pause, or deadline expiration."""
         running_tasks: dict[TaskId, asyncio.Task[TaskResult]] = {}
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._workflow_deadline_seconds
 
         try:
-            while not state.is_terminal:
+            while not state.is_terminal and state.pending_approval is None:
                 now = loop.time()
                 remaining_deadline = deadline - now
                 if remaining_deadline <= 0:
@@ -426,47 +560,48 @@ class DagScheduler:
                     # Workflow deadline reached while awaiting workers
                     break
 
-                # Map completed worker tasks to their planned task IDs
-                completed_by_task_id = {tid: t for tid, t in running_tasks.items() if t in done}
+                state, pause_requested = self._apply_completed_tasks(
+                    state,
+                    running_tasks,
+                    done,
+                    pause_on_approval=pause_on_approval,
+                )
 
-                # Deterministically apply completed results in original ValidatedPlan.tasks order
-                for planned_task in state.plan.tasks:
-                    task_id = planned_task.task_id
-                    if task_id not in completed_by_task_id:
-                        continue
-
-                    completed_task = running_tasks.pop(task_id)
-
-                    try:
-                        task_result = completed_task.result()
-                    except asyncio.CancelledError:
-                        task_result = TaskResult(
-                            task_id=task_id,
-                            status="cancelled",
-                            summary=f"Task '{task_id}' was cancelled",
-                            evidence=(),
+                if pause_requested:
+                    # Drain any remaining in-flight independent tasks cleanly before yielding
+                    if running_tasks:
+                        drain_timeout = max(0.0, deadline - loop.time())
+                        drained, _ = await asyncio.wait(
+                            running_tasks.values(),
+                            timeout=drain_timeout,
+                            return_when=asyncio.ALL_COMPLETED,
                         )
-                    except Exception:
-                        task_result = TaskResult(
-                            task_id=task_id,
-                            status="failed",
-                            summary=f"Worker task '{task_id}' raised an unhandled exception",
-                            safe_error_code=INTERNAL_FAILURE_CODE,
-                            evidence=(),
-                        )
-
-                    state = transition_task(
-                        state,
-                        task_id,
-                        task_result.status,
-                        result=task_result,
-                    )
+                        if drained:
+                            state, _ = self._apply_completed_tasks(
+                                state,
+                                running_tasks,
+                                drained,
+                                pause_on_approval=False,
+                            )
+                        if running_tasks:
+                            for t in running_tasks.values():
+                                t.cancel()
+                            await asyncio.gather(*running_tasks.values(), return_exceptions=True)
+                            for tid in list(running_tasks.keys()):
+                                running_tasks.pop(tid, None)
+                                state = transition_task(
+                                    state,
+                                    tid,
+                                    "cancelled",
+                                    summary="Task cancelled while pausing for approval.",
+                                )
+                    return state
 
                 # Propagate dependency resolution downstream
                 state = resolve_task_dependencies(state)
 
             # If loop exited before state is fully terminal, handle deadline expiration
-            if not state.is_terminal:
+            if not state.is_terminal and state.pending_approval is None:
                 state = await self._handle_deadline_expiration(state, running_tasks)
 
             return state
@@ -479,6 +614,66 @@ class DagScheduler:
                 await asyncio.gather(*running_tasks.values(), return_exceptions=True)
             raise
 
+    @staticmethod
+    def _apply_completed_tasks(
+        state: DagExecutionState,
+        running_tasks: dict[TaskId, asyncio.Task[TaskResult]],
+        done: set[asyncio.Task[TaskResult]],
+        *,
+        pause_on_approval: bool,
+    ) -> tuple[DagExecutionState, bool]:
+        """Apply completed asyncio worker results deterministically in plan order."""
+        completed_by_task_id = {tid: t for tid, t in running_tasks.items() if t in done}
+        pause_requested = False
+
+        for planned_task in state.plan.tasks:
+            task_id = planned_task.task_id
+            if task_id not in completed_by_task_id:
+                continue
+
+            completed_task = running_tasks.pop(task_id)
+            try:
+                task_result = completed_task.result()
+            except asyncio.CancelledError:
+                task_result = TaskResult(
+                    task_id=task_id,
+                    status="cancelled",
+                    summary=f"Task '{task_id}' was cancelled",
+                    evidence=(),
+                )
+            except Exception:
+                task_result = TaskResult(
+                    task_id=task_id,
+                    status="failed",
+                    summary=f"Worker task '{task_id}' raised an unhandled exception",
+                    safe_error_code=INTERNAL_FAILURE_CODE,
+                    evidence=(),
+                )
+
+            if (
+                pause_on_approval
+                and state.pending_approval is None
+                and task_result.status == "failed"
+                and task_result.safe_error_code == "REQUIRES_APPROVAL"
+                and task_result.pending_approval is not None
+            ):
+                state = transition_task(
+                    state,
+                    task_id,
+                    "waiting_for_approval",
+                    pending_approval=task_result.pending_approval,
+                )
+                pause_requested = True
+            else:
+                state = transition_task(
+                    state,
+                    task_id,
+                    task_result.status,
+                    result=task_result,
+                )
+
+        return state, pause_requested
+
     async def __call__(
         self,
         plan: ValidatedPlan,
@@ -487,15 +682,13 @@ class DagScheduler:
         """Allow calling scheduler instance directly."""
         return await self.execute_dag(plan, user_context=user_context)
 
-    async def _execute_task_worker(
+    def _build_task_request(
         self,
         planned_task: PlannedTask,
         state: DagExecutionState,
         user_context: TrustedUserContext | None,
-    ) -> TaskResult:
-        """Execute one planned task within a bounded worker."""
-        # Build dependency summaries only from successful direct dependencies,
-        # respecting individual bounds, aggregate limit, and maximum count.
+    ) -> SpecialistTaskRequest:
+        """Build dependency summaries and structured outputs for a planned task."""
         dep_summaries: list[str] = []
         dep_structured: list[DependencyStructuredOutput] = []
         remaining_budget = MAX_TOTAL_DEPENDENCY_CHARACTERS
@@ -550,7 +743,7 @@ class DagScheduler:
                         )
                     )
 
-        task_request = SpecialistTaskRequest(
+        return SpecialistTaskRequest(
             task_id=planned_task.task_id,
             specialist=planned_task.specialist,
             objective=planned_task.objective,
@@ -559,6 +752,50 @@ class DagScheduler:
             dependency_structured_outputs=tuple(dep_structured),
             user_context=user_context,
         )
+
+    @staticmethod
+    def _validate_worker_result(task_id: TaskId, raw_result: object) -> TaskResult:
+        """Validate that an executor output is a well-formed TaskResult for task_id."""
+        if not isinstance(raw_result, TaskResult):
+            return TaskResult(
+                task_id=task_id,
+                status="failed",
+                summary=f"Executor returned invalid non-TaskResult output for task '{task_id}'",
+                safe_error_code=INVALID_EXECUTOR_RESULT_CODE,
+                evidence=(),
+            )
+        if raw_result.task_id != task_id:
+            return TaskResult(
+                task_id=task_id,
+                status="failed",
+                summary=(
+                    f"Executor returned result with mismatched task_id '{raw_result.task_id}' "
+                    f"instead of expected '{task_id}'"
+                ),
+                safe_error_code=INVALID_EXECUTOR_RESULT_CODE,
+                evidence=(),
+            )
+        if raw_result.status not in ("succeeded", "failed", "cancelled"):
+            return TaskResult(
+                task_id=task_id,
+                status="failed",
+                summary=(
+                    f"Executor returned invalid execution status '{raw_result.status}' "
+                    f"for task '{task_id}'"
+                ),
+                safe_error_code=INVALID_EXECUTOR_RESULT_CODE,
+                evidence=(),
+            )
+        return raw_result
+
+    async def _execute_task_worker(
+        self,
+        planned_task: PlannedTask,
+        state: DagExecutionState,
+        user_context: TrustedUserContext | None,
+    ) -> TaskResult:
+        """Execute one planned task within a bounded worker."""
+        task_request = self._build_task_request(planned_task, state, user_context)
 
         try:
             raw_result = await asyncio.wait_for(
@@ -589,44 +826,7 @@ class DagScheduler:
                 evidence=(),
             )
 
-        # Validate raw_result
-        if not isinstance(raw_result, TaskResult):
-            return TaskResult(
-                task_id=planned_task.task_id,
-                status="failed",
-                summary=(
-                    f"Executor returned invalid non-TaskResult output for task "
-                    f"'{planned_task.task_id}'"
-                ),
-                safe_error_code=INVALID_EXECUTOR_RESULT_CODE,
-                evidence=(),
-            )
-
-        if raw_result.task_id != planned_task.task_id:
-            return TaskResult(
-                task_id=planned_task.task_id,
-                status="failed",
-                summary=(
-                    f"Executor returned result with mismatched task_id '{raw_result.task_id}' "
-                    f"instead of expected '{planned_task.task_id}'"
-                ),
-                safe_error_code=INVALID_EXECUTOR_RESULT_CODE,
-                evidence=(),
-            )
-
-        if raw_result.status not in ("succeeded", "failed", "cancelled"):
-            return TaskResult(
-                task_id=planned_task.task_id,
-                status="failed",
-                summary=(
-                    f"Executor returned invalid execution status '{raw_result.status}' "
-                    f"for task '{planned_task.task_id}'"
-                ),
-                safe_error_code=INVALID_EXECUTOR_RESULT_CODE,
-                evidence=(),
-            )
-
-        return raw_result
+        return self._validate_worker_result(planned_task.task_id, raw_result)
 
     async def _handle_deadline_expiration(
         self,

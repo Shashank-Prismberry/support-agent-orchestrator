@@ -10,18 +10,20 @@ from pydantic import (
     ConfigDict,
     Field,
     StringConstraints,
+    field_serializer,
     field_validator,
     model_validator,
 )
 
-from support_agent_orchestrator.domain.planning import TaskId, ValidatedPlan
+from support_agent_orchestrator.domain.planning import SpecialistName, TaskId, ValidatedPlan
 
-NonterminalTaskStatus = Literal["pending", "ready", "running"]
+NonterminalTaskStatus = Literal["pending", "ready", "running", "waiting_for_approval"]
 TerminalTaskStatus = Literal["succeeded", "failed", "blocked", "cancelled", "skipped"]
 TaskExecutionStatus = Literal[
     "pending",
     "ready",
     "running",
+    "waiting_for_approval",
     "succeeded",
     "failed",
     "blocked",
@@ -29,7 +31,9 @@ TaskExecutionStatus = Literal[
     "skipped",
 ]
 
-NONTERMINAL_STATUSES: frozenset[TaskExecutionStatus] = frozenset({"pending", "ready", "running"})
+NONTERMINAL_STATUSES: frozenset[TaskExecutionStatus] = frozenset(
+    {"pending", "ready", "running", "waiting_for_approval"}
+)
 TERMINAL_STATUSES: frozenset[TaskExecutionStatus] = frozenset(
     {"succeeded", "failed", "blocked", "cancelled", "skipped"}
 )
@@ -47,6 +51,10 @@ ALLOWED_TRANSITIONS: frozenset[tuple[TaskExecutionStatus, TaskExecutionStatus]] 
         ("running", "succeeded"),
         ("running", "failed"),
         ("running", "cancelled"),
+        ("running", "waiting_for_approval"),
+        ("waiting_for_approval", "running"),
+        ("waiting_for_approval", "failed"),
+        ("waiting_for_approval", "cancelled"),
     }
 )
 
@@ -153,6 +161,51 @@ def _sanitize_structured_records(value: object) -> tuple[dict[str, Any], ...]:
     return tuple(cleaned)
 
 
+class PendingApprovalOperation(_ExecutionModel):
+    """Serializable, secret-free metadata for a paused approval-required DAG operation."""
+
+    task_id: TaskId
+    specialist: SpecialistName
+    tool_name: Annotated[
+        str,
+        StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=64),
+    ]
+    arguments: dict[str, Any]
+    invoice_id: Annotated[
+        str,
+        StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=64),
+    ]
+    amount: Annotated[
+        str,
+        StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=32),
+    ]
+    reason: Annotated[
+        str,
+        StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=500),
+    ]
+    idempotency_key: Annotated[
+        str,
+        StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=200),
+    ]
+
+    @field_validator("arguments", mode="before")
+    @classmethod
+    def _sanitize_arguments(cls, value: object) -> dict[str, Any]:
+        if not isinstance(value, Mapping):
+            raise ValueError("arguments must be a mapping")
+        cleaned: dict[str, Any] = {}
+        for raw_key, raw_val in value.items():
+            key = str(raw_key).strip()
+            if not key:
+                raise ValueError("Argument keys must be non-empty strings")
+            if key.lower() in _FORBIDDEN_STRUCTURED_OUTPUT_KEYS:
+                raise ValueError(
+                    f"Sensitive key '{key}' is not allowed in pending approval arguments"
+                )
+            cleaned[key] = _coerce_structured_value(raw_val)
+        return cleaned
+
+
 class TaskResult(_ExecutionModel):
     """Immutable outcome produced by executing one planned task."""
 
@@ -166,6 +219,7 @@ class TaskResult(_ExecutionModel):
     is_empty_result: bool = False
     safe_error_code: SafeErrorCode | None = None
     blocked_by: tuple[TaskId, ...] = Field(default=(), max_length=10)
+    pending_approval: PendingApprovalOperation | None = None
 
     @field_validator("structured_outputs", mode="before")
     @classmethod
@@ -210,6 +264,14 @@ class TaskResult(_ExecutionModel):
             if self.is_empty_result:
                 raise ValueError("A skipped task result cannot be marked as is_empty_result")
 
+        if self.pending_approval is not None:
+            if self.status != "failed" or self.safe_error_code != "REQUIRES_APPROVAL":
+                raise ValueError(
+                    "pending_approval metadata is only valid on a REQUIRES_APPROVAL task result"
+                )
+            if self.pending_approval.task_id != self.task_id:
+                raise ValueError("pending_approval.task_id must match TaskResult.task_id")
+
         return self
 
 
@@ -219,6 +281,7 @@ class DagExecutionState(_ExecutionModel):
     plan: ValidatedPlan
     task_statuses: MappingProxyType[TaskId, TaskExecutionStatus]
     task_results: MappingProxyType[TaskId, TaskResult]
+    pending_approval: PendingApprovalOperation | None = None
 
     model_config = ConfigDict(
         extra="forbid",
@@ -238,8 +301,21 @@ class DagExecutionState(_ExecutionModel):
     @classmethod
     def _wrap_results(cls, value: object) -> object:
         if isinstance(value, Mapping) and not isinstance(value, MappingProxyType):
-            return MappingProxyType(dict(value))
+            coerced = {
+                k: (
+                    v
+                    if isinstance(v, TaskResult)
+                    else TaskResult.model_validate_json(json.dumps(dict(v)))
+                )
+                for k, v in value.items()
+            }
+            return MappingProxyType(coerced)
         return value
+
+    @field_serializer("task_statuses", "task_results")
+    @classmethod
+    def _serialize_mapping_proxy(cls, value: MappingProxyType[Any, Any]) -> dict[str, Any]:
+        return dict(value)
 
     @model_validator(mode="after")
     def validate_plan_and_state_consistency(self) -> "DagExecutionState":
@@ -300,6 +376,17 @@ class DagExecutionState(_ExecutionModel):
                         "must not have a TaskResult"
                     )
 
+        if self.pending_approval is not None:
+            if self.pending_approval.task_id not in plan_task_ids:
+                raise ValueError(
+                    f"pending_approval references unknown task '{self.pending_approval.task_id}'"
+                )
+            if self.task_statuses[self.pending_approval.task_id] != "waiting_for_approval":
+                raise ValueError(
+                    f"pending_approval task '{self.pending_approval.task_id}' must have "
+                    "status 'waiting_for_approval'"
+                )
+
         return self
 
     @property
@@ -356,6 +443,7 @@ class DagExecutionState(_ExecutionModel):
         safe_error_code: str | None = None,
         summary: str = "",
         evidence: tuple[EvidenceRef, ...] = (),
+        pending_approval: PendingApprovalOperation | None = None,
     ) -> "DagExecutionState":
         """Return a new DagExecutionState with the specified task transitioned."""
         return transition_task(
@@ -367,6 +455,7 @@ class DagExecutionState(_ExecutionModel):
             safe_error_code=safe_error_code,
             summary=summary,
             evidence=evidence,
+            pending_approval=pending_approval,
         )
 
 
@@ -400,6 +489,7 @@ def transition_task(
     safe_error_code: str | None = None,
     summary: str = "",
     evidence: tuple[EvidenceRef, ...] = (),
+    pending_approval: PendingApprovalOperation | None = None,
 ) -> DagExecutionState:
     """Transition a task to a new status and return a new DagExecutionState.
 
@@ -456,8 +546,21 @@ def transition_task(
         if result is not None:
             raise ValueError(f"Nonterminal status '{new_status}' cannot have a TaskResult")
 
+    new_pending_approval = state.pending_approval
+    if new_status == "waiting_for_approval":
+        if pending_approval is not None:
+            if pending_approval.task_id != task_id:
+                raise ValueError(
+                    f"pending_approval.task_id '{pending_approval.task_id}' "
+                    f"must match '{task_id}'"
+                )
+            new_pending_approval = pending_approval
+    elif state.pending_approval is not None and state.pending_approval.task_id == task_id:
+        new_pending_approval = None
+
     return DagExecutionState(
         plan=state.plan,
         task_statuses=new_statuses,
         task_results=new_results,
+        pending_approval=new_pending_approval,
     )

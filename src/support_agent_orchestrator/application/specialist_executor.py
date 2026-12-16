@@ -27,6 +27,7 @@ from support_agent_orchestrator.domain.execution import (
     MAX_STRUCTURED_OUTPUT_CHARACTERS,
     MAX_STRUCTURED_OUTPUT_ITEMS,
     EvidenceRef,
+    PendingApprovalOperation,
     SafeErrorCode,
     TaskResult,
 )
@@ -1352,6 +1353,21 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                     evidence=(),
                 )
 
+    async def execute_approved_operation(
+        self,
+        request: SpecialistTaskRequest,
+        pending: PendingApprovalOperation,
+    ) -> TaskResult:
+        """Execute a previously validated, approval-gated operation using its original arguments."""
+        arguments = dict(pending.arguments)
+        arguments["idempotency_key"] = pending.idempotency_key
+        return await self._execute_mcp_tool_call(
+            request,
+            pending.tool_name,
+            arguments,
+            operation_id=f"{pending.task_id}:{pending.tool_name}",
+        )
+
     async def execute_tool_decision(
         self,
         request: SpecialistTaskRequest,
@@ -1477,6 +1493,30 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
             gate_err = _check_refund_gate(call_arguments, approval_token=approval_token)
             if gate_err is not None:
                 code, msg = gate_err.split(": ", 1)
+                pending_op: PendingApprovalOperation | None = None
+                if code == "REQUIRES_APPROVAL":
+                    pending = extract_pending_refund_approval(call_arguments)
+                    if pending is not None and pending.reason and pending.idempotency_key:
+                        sanitized_args = {
+                            k: v
+                            for k, v in call_arguments.items()
+                            if str(k).lower() not in _SENSITIVE_STRUCTURED_KEYS
+                            and str(k) != "approval_token"
+                        }
+                        sanitized_args["amount"] = f"{pending.amount.quantize(Decimal('0.01'))}"
+                        sanitized_args["invoice_id"] = str(pending.invoice_id)
+                        sanitized_args["reason"] = pending.reason
+                        sanitized_args["idempotency_key"] = pending.idempotency_key
+                        pending_op = PendingApprovalOperation(
+                            task_id=request.task_id,
+                            specialist=request.specialist,
+                            tool_name=tool_name,
+                            arguments=sanitized_args,
+                            invoice_id=str(pending.invoice_id),
+                            amount=f"{pending.amount.quantize(Decimal('0.01'))}",
+                            reason=pending.reason,
+                            idempotency_key=pending.idempotency_key,
+                        )
                 return (
                     TaskResult(
                         task_id=request.task_id,
@@ -1484,6 +1524,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                         summary=msg,
                         safe_error_code=code,
                         evidence=(),
+                        pending_approval=pending_op,
                     ),
                     False,
                 )

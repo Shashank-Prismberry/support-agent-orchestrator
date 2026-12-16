@@ -433,6 +433,15 @@ _CUSTOMER_SAFE_ERROR_MESSAGES: dict[str, str] = {
         "The requested operation could not be completed because the tool arguments were invalid."
     ),
     "REQUIRES_APPROVAL": "This operation requires approval before it can be completed.",
+    "APPROVAL_REJECTED": "The refund request was rejected and will not be processed.",
+    "APPROVAL_EXPIRED": "The refund approval expired and the refund was not processed.",
+    "CONDITION_EVALUATION_ERROR": (
+        "The requested operation could not be evaluated safely from prior task outputs."
+    ),
+    "TASK_TIMEOUT": (
+        "The requested operation timed out before completion; "
+        "its final status requires verification."
+    ),
     "MCP_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
     "SERVICE_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
     "BACKEND_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
