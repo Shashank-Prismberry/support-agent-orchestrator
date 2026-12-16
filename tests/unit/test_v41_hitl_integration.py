@@ -1334,3 +1334,236 @@ def test_unique_redis_consumer_identities_per_process_and_role() -> None:
     assert job_proc.worker_id == job_proc.worker_id
     assert stream_proc.worker_id == stream_proc.worker_id
     assert job_proc.worker_id != stream_proc.worker_id
+
+
+@pytest.mark.asyncio
+async def test_internal_hitl_validate_preserves_paused_state_on_mismatch_and_allows_retry() -> None:
+    transport = _RedisFake()
+    job_proc, coordinator, session_orch, mcp_calls, resume_count = _build_hitl_harness(transport)
+    job_id = uuid4()
+    thread_id = uuid4()
+
+    await job_proc.process_entry(
+        "1-0",
+        _job_fields(job_id=job_id, thread_id=thread_id, ctx=_customer_ctx(), mode="customer"),
+    )
+    hitl_ev = json.loads(transport.histories[str(job_id)][-1])
+    exec_id = UUID(hitl_ev["data"]["execution_id"])
+
+    now = int(datetime.now(UTC).timestamp())
+    verifier = InternalServiceVerifier(
+        internal_service_key=SHARED_SECRET,
+        replay_transport=transport,
+        clock=lambda: float(now),
+    )
+
+    class _StubReqSvc(AuthenticatedRequestService):
+        pass
+
+    req_svc = _StubReqSvc(
+        identity_resolver=object(),  # type: ignore[arg-type]
+        graph=object(),  # type: ignore[arg-type]
+        session_orchestrator=session_orch,
+    )
+    app = create_app(
+        request_service=req_svc,
+        internal_verifier=verifier,
+        hitl_coordinator=coordinator,
+    )
+
+    validate_payload = {
+        "invoice_id": str(INVOICE_ID),
+        "amount": "250.00",
+        "org_id": str(ORG_A),
+        "job_id": str(job_id),
+        "execution_id": str(exec_id),
+        "thread_id": str(thread_id),
+    }
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://test",
+        ) as client:
+            for override in (
+                {"invoice_id": str(uuid4())},
+                {"execution_id": str(uuid4())},
+                {"org_id": str(uuid4())},
+                {"amount": "199.00"},
+                {"job_id": str(uuid4())},
+            ):
+                bad_body = json.dumps({**validate_payload, **override}).encode()
+                bad_res = await client.post(
+                    "/internal/hitl/validate",
+                    content=bad_body,
+                    headers=_signed_headers(
+                        raw_body=bad_body, ts=now, path="/internal/hitl/validate"
+                    ),
+                )
+                assert bad_res.status_code == 409
+                assert bad_res.json()["error"]["code"] == "CONFLICT"
+
+            assert resume_count["count"] == 0
+            assert not any(
+                k.startswith("hitl:decision:") or k.startswith("hitl:exec:done:")
+                for k in transport.kv
+            )
+
+            ok_body = json.dumps(validate_payload).encode()
+            ok_res = await client.post(
+                "/internal/hitl/validate",
+                content=ok_body,
+                headers=_signed_headers(
+                    raw_body=ok_body, ts=now, path="/internal/hitl/validate"
+                ),
+            )
+            assert ok_res.status_code == 200
+            assert ok_res.json() == {"valid": True, "mode": "customer"}
+            assert resume_count["count"] == 0
+            assert not any(
+                k.startswith("hitl:decision:") or k.startswith("hitl:exec:done:")
+                for k in transport.kv
+            )
+
+            decision_body = json.dumps(
+                {
+                    "decision_id": str(uuid4()),
+                    "decision": "approved",
+                    "invoice_id": str(INVOICE_ID),
+                    "amount": "250.00",
+                    "org_id": str(ORG_A),
+                    "approver_id": str(ADMIN_ID),
+                    "approval_token": "adm-tok-retry",
+                    "idempotency_key": "hitl-idemp-retry",
+                    "job_id": str(job_id),
+                    "execution_id": str(exec_id),
+                    "thread_id": str(thread_id),
+                    "mode": "customer",
+                }
+            ).encode()
+            dec_res = await client.post(
+                "/internal/hitl/decision",
+                content=decision_body,
+                headers=_signed_headers(raw_body=decision_body, ts=now),
+            )
+            assert dec_res.status_code == 200
+            assert dec_res.json()["status"] == "resumed"
+            assert resume_count["count"] == 1
+            assert len(mcp_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_worker_restart_redelivery_after_resume_is_duplicate_no_second_refund() -> None:
+    transport = _RedisFake()
+    job_proc, coordinator, _, mcp_calls, resume_count = _build_hitl_harness(transport)
+    job_id = uuid4()
+    thread_id = uuid4()
+
+    await job_proc.process_entry(
+        "1-0",
+        _job_fields(job_id=job_id, thread_id=thread_id, ctx=_customer_ctx(), mode="customer"),
+    )
+    exec_id = UUID(json.loads(transport.histories[str(job_id)][-1])["data"]["execution_id"])
+
+    decision_fields = {
+        "decision_id": str(uuid4()),
+        "decision": "approved",
+        "invoice_id": str(INVOICE_ID),
+        "amount": "250.00",
+        "org_id": str(ORG_A),
+        "approver_id": str(ADMIN_ID),
+        "approval_token": "adm-tok-restart",
+        "idempotency_key": "hitl-idemp-restart",
+        "job_id": str(job_id),
+        "execution_id": str(exec_id),
+        "thread_id": str(thread_id),
+        "mode": "customer",
+    }
+
+    worker_1 = HitlDecisionStreamProcessor(transport=transport, coordinator=coordinator)
+    res_1 = await worker_1.process_entry("10-0", {"payload": json.dumps(decision_fields)})
+    assert res_1 == "resumed"
+    assert resume_count["count"] == 1
+    assert len(mcp_calls) == 1
+
+    # Simulate worker restart with a new processor instance receiving PEL redelivery
+    worker_2 = HitlDecisionStreamProcessor(transport=transport, coordinator=coordinator)
+    res_2 = await worker_2.process_entry("10-0", {"payload": json.dumps(decision_fields)})
+    assert res_2 == "duplicate"
+    assert resume_count["count"] == 1
+    assert len(mcp_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_hitl_expiry_validation_with_controllable_clock() -> None:
+    from support_agent_orchestrator.application.hitl_decisions import (
+        HitlDecisionValidationError,
+    )
+    transport = _RedisFake()
+    job_proc, _, session_orch, mcp_calls, resume_count = _build_hitl_harness(transport)
+    job_id = uuid4()
+    thread_id = uuid4()
+    await job_proc.process_entry(
+        "1-0",
+        _job_fields(job_id=job_id, thread_id=thread_id, ctx=_customer_ctx(), mode="customer"),
+    )
+    exec_id = UUID(json.loads(transport.histories[str(job_id)][-1])["data"]["execution_id"])
+
+    fixed_now = 1_700_000_000.0
+    strict_coord = HitlDecisionCoordinator(
+        transport=transport,
+        session_orchestrator=session_orch,
+        clock=lambda: fixed_now,
+        require_approval_expiry=True,
+    )
+
+    base = {
+        "decision_id": str(uuid4()),
+        "decision": "approved",
+        "invoice_id": str(INVOICE_ID),
+        "amount": "250.00",
+        "org_id": str(ORG_A),
+        "approver_id": str(ADMIN_ID),
+        "approval_token": "adm-tok-no-ts",
+        "idempotency_key": "hitl-idemp-exp",
+        "job_id": str(job_id),
+        "execution_id": str(exec_id),
+        "thread_id": str(thread_id),
+        "mode": "customer",
+    }
+
+    # Missing expiry when required -> fail closed before resume
+    with pytest.raises(HitlDecisionValidationError, match="expiry is required"):
+        await strict_coord.process_decision(HitlDecisionPayload.model_validate(base))
+
+    # Expired explicit expires_at -> fail closed
+    with pytest.raises(HitlDecisionValidationError, match="expired"):
+        await strict_coord.process_decision(
+            HitlDecisionPayload.model_validate(
+                {**base, "decision_id": str(uuid4()), "expires_at": int(fixed_now) - 1}
+            )
+        )
+
+    # Expired timestamped approval_token -> fail closed
+    with pytest.raises(HitlDecisionValidationError, match="expired"):
+        await strict_coord.process_decision(
+            HitlDecisionPayload.model_validate(
+                {
+                    **base,
+                    "decision_id": str(uuid4()),
+                    "approval_token": f"{int(fixed_now)}.{ADMIN_ID}.deadbeef",
+                }
+            )
+        )
+    assert resume_count["count"] == 0
+    assert len(mcp_calls) == 0
+
+    # Valid future expires_at -> resumes once
+    res = await strict_coord.process_decision(
+        HitlDecisionPayload.model_validate(
+            {**base, "decision_id": str(uuid4()), "expires_at": int(fixed_now) + 300}
+        )
+    )
+    assert res.status == "resumed"
+    assert resume_count["count"] == 1
+    assert len(mcp_calls) == 1

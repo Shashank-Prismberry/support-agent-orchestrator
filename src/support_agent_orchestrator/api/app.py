@@ -23,6 +23,7 @@ from support_agent_orchestrator.application.hitl_decisions import (
     HitlDecisionCoordinator,
     HitlDecisionInProgressError,
     HitlDecisionPayload,
+    HitlDecisionValidatePayload,
     HitlDecisionValidationError,
 )
 from support_agent_orchestrator.application.ingress import (
@@ -233,6 +234,7 @@ def create_app(
                     transport=redis_transport,
                     session_orchestrator=svc._session_orchestrator,
                     job_processor=job_proc,
+                    require_approval_expiry=True,
                 )
             else:
                 app.state.hitl_coordinator = None
@@ -591,6 +593,48 @@ def create_app(
             limit=page.limit,
             offset=page.offset,
         )
+
+    @app.post(
+        "/internal/hitl/validate",
+        response_model=None,
+        include_in_schema=False,
+    )
+    async def validate_internal_hitl_decision(
+        request: Request,
+        x_service_id: str | None = Header(default=None, alias="X-Service-Id"),
+        x_timestamp: str | None = Header(default=None, alias="X-Timestamp"),
+        x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+        x_service_signature: str | None = Header(default=None, alias="X-Service-Signature"),
+    ) -> dict[str, Any] | JSONResponse:
+        raw_body = await request.body()
+        auth_err = await _verify_internal(
+            request, x_service_id, x_timestamp, x_request_id, x_service_signature, raw_body
+        )
+        if auth_err is not None:
+            return auth_err
+
+        try:
+            decoded = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise HitlDecisionValidationError("Malformed HITL validation JSON body") from exc
+
+        try:
+            payload = HitlDecisionValidatePayload.model_validate(decoded)
+        except ValidationError as exc:
+            raise HitlDecisionValidationError("Invalid HITL validation payload") from exc
+
+        coordinator: HitlDecisionCoordinator | None = getattr(
+            request.app.state, "hitl_coordinator", None
+        )
+        if coordinator is None:
+            return _error_response(
+                503,
+                "SERVICE_UNAVAILABLE",
+                "HITL decision coordinator is not available",
+            )
+
+        effective_mode = await coordinator.validate_decision_correlation(payload)
+        return {"valid": True, "mode": effective_mode}
 
     @app.post(
         "/internal/hitl/decision",

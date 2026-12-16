@@ -1156,3 +1156,127 @@ async def test_deep_workflow_response_synthesis_generator_fallback(
     # Even though generator failed, deterministic fallback produced valid response
     assert len(result.state["messages"]) == 2
     assert result.state["messages"][1].content.startswith("I have completed your request:")
+
+
+@pytest.mark.asyncio
+async def test_multi_specialist_quick_analysis_is_promoted_and_routed_to_planner(
+    trusted_context: TrustedUserContext,
+    user_message,
+) -> None:
+    """Test K: multi-specialist analysis promoted to deep routes to planner, not supervisor."""
+    plan = ValidatedPlan(
+        tasks=(
+            PlannedTask(
+                task_id="task_1",
+                specialist="triage",
+                objective="Retrieve support tickets",
+                expected_outputs=("tickets",),
+            ),
+            PlannedTask(
+                task_id="task_2",
+                specialist="billing",
+                objective="Prepare $125 refund",
+                expected_outputs=("refund",),
+            ),
+        )
+    )
+    terminal_state = DagExecutionState(
+        plan=plan,
+        task_statuses={"task_1": "succeeded", "task_2": "succeeded"},
+        task_results={
+            "task_1": TaskResult(task_id="task_1", status="succeeded", summary="Found 1 ticket"),
+            "task_2": TaskResult(task_id="task_2", status="succeeded", summary="Refund prepared"),
+        },
+    )
+    scheduler = FakeDagScheduler(result=terminal_state)
+
+    class ReadyPlanner:
+        def __init__(self) -> None:
+            self.called = False
+
+        async def plan(self, request: PlanningInput) -> PlanProposal:
+            self.called = True
+            return PlanProposal(disposition="ready", tasks=plan.tasks)
+
+    planner = ReadyPlanner()
+    router = DeterministicRouter("billing")
+
+    graph = build_orchestration_graph(
+        router,
+        analyzer=DeterministicAnalyzer(
+            RequestAnalysis(
+                mode="quick",
+                intent="mixed",
+                requested_outcomes=("Retrieve tickets", "Prepare $125 refund"),
+                required_specialists=("triage", "billing"),
+            )
+        ),
+        planning_service=PlanningService(planner),
+        conversational_generator=unused_conversational_generator(),
+        specialists=fake_specialists(),
+        dag_scheduler=scheduler,
+    )
+
+    result = await graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+    assert planner.called is True
+    assert router.calls == 0
+    assert result.disposition == "ready"
+    assert result.aggregated_outcome is not None
+    assert len(result.aggregated_outcome.task_outcomes) == 2
+
+
+@pytest.mark.asyncio
+async def test_single_specialist_quick_and_conversational_routes_unchanged(
+    trusted_context: TrustedUserContext,
+    user_message,
+) -> None:
+    """Tests L & M: single-specialist quick -> Supervisor; conversational -> conversational."""
+    class _ConversationalGen:
+        async def generate(self, request: GenerationRequest) -> str:
+            return "A refund returns funds to your payment method."
+
+    router = DeterministicRouter("billing")
+    specs = fake_specialists()
+    quick_graph = build_orchestration_graph(
+        router,
+        analyzer=DeterministicAnalyzer(
+            RequestAnalysis(
+                mode="quick",
+                intent="billing",
+                requested_outcomes=("Check invoice A", "Check invoice B"),
+                required_specialists=("billing",),
+            )
+        ),
+        planning_service=unused_planning_service(),
+        conversational_generator=unused_conversational_generator(),
+        specialists=specs,
+        dag_scheduler=FakeDagScheduler(),
+    )
+    quick_res = await quick_graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+    assert router.calls == 1
+    assert quick_res.disposition == "quick"
+
+    conv_graph = build_orchestration_graph(
+        DeterministicRouter("triage"),
+        analyzer=DeterministicAnalyzer(
+            RequestAnalysis(
+                mode="conversational",
+                intent="general_support",
+                requested_outcomes=("Explain what a refund means",),
+                required_specialists=(),
+            )
+        ),
+        planning_service=unused_planning_service(),
+        conversational_generator=_ConversationalGen(),
+        specialists=fake_specialists(),
+        dag_scheduler=FakeDagScheduler(),
+    )
+    conv_res = await conv_graph.ainvoke(
+        create_internal_graph_input(user_context=trusted_context, messages=[user_message])
+    )
+    assert conv_res.disposition == "conversational"
+    assert "refund returns funds" in conv_res.state["messages"][-1].content

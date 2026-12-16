@@ -364,7 +364,7 @@ async def test_composition_binds_one_shared_model_for_every_llm_component(monkey
     assert isinstance(graph, OrchestrationGraph)
     assert len(model.bindings) == 8
     assert set(model.bindings) == {
-        frozenset({"mode", "intent", "requested_outcomes"}),
+        frozenset({"mode", "intent", "requested_outcomes", "required_specialists"}),
         frozenset({"specialist", "reason"}),
         frozenset({"disposition", "tasks", "clarification_question"}),
         frozenset({"decision", "response_text", "tool_name", "arguments_json", "rationale"}),

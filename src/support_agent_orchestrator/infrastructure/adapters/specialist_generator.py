@@ -209,16 +209,50 @@ def _build_structured_specialist_model(chat_model: BaseChatModel) -> Any:
     return chat_model.with_structured_output(_SpecialistDecisionWire)
 
 
+def _extract_groq_error_diagnostics(
+    exc: Exception,
+) -> tuple[int | None, str | None, str | None]:
+    """Safely extract (status_code, error_code, error_type) without prompts or secrets."""
+    try:
+        raw_status = getattr(exc, "status_code", None)
+        status_code = (
+            raw_status
+            if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+            else None
+        )
+        body = getattr(exc, "body", None)
+        err_code: str | None = None
+        err_type: str | None = None
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict):
+                raw_code = err.get("code")
+                raw_type = err.get("type")
+                if isinstance(raw_code, str) and raw_code.strip():
+                    err_code = raw_code.strip()
+                if isinstance(raw_type, str) and raw_type.strip():
+                    err_type = raw_type.strip()
+        return status_code, err_code, err_type
+    except Exception:
+        return None, None, None
+
+
 def _is_groq_tool_use_failed(exc: Exception) -> bool:
     """Return True when Groq rejects json_schema/tool_choice=none due to tool_use_failed."""
     if type(exc).__name__ != "BadRequestError":
         return False
-    body = getattr(exc, "body", None)
-    if isinstance(body, dict):
-        err = body.get("error")
-        if isinstance(err, dict) and err.get("code") == "tool_use_failed":
-            return True
+    _, err_code, _ = _extract_groq_error_diagnostics(exc)
+    if err_code == "tool_use_failed":
+        return True
     return "tool_use_failed" in str(exc)
+
+
+def _is_groq_json_validate_failed(exc: Exception) -> bool:
+    """Return True only for Groq BadRequestError with error.code == 'json_validate_failed'."""
+    if type(exc).__name__ != "BadRequestError":
+        return False
+    _, err_code, _ = _extract_groq_error_diagnostics(exc)
+    return err_code == "json_validate_failed"
 
 
 def _validate_and_convert_decision(raw_decision: object) -> str | dict[str, Any]:
@@ -342,10 +376,46 @@ class LangChainSpecialistGenerator(AgentResponseGenerator):
                         raise SpecialistExecutionError(
                             f"Specialist LLM invocation failed ({type(fc_exc).__name__})"
                         ) from None
-                logger.warning(
-                    "Specialist LLM invocation failed (%s)",
-                    type(exc).__name__,
-                )
+                if _is_groq_json_validate_failed(exc):
+                    status_code, err_code, err_type = _extract_groq_error_diagnostics(exc)
+                    retry_permitted = attempt < self._max_parse_retries
+                    logger.warning(
+                        "Groq json_validate_failed on attempt %d/%d "
+                        "(status=%s, code=%s, type=%s, retry_permitted=%s)",
+                        attempt + 1,
+                        self._max_parse_retries + 1,
+                        status_code,
+                        err_code,
+                        err_type,
+                        retry_permitted,
+                    )
+                    last_error = SpecialistExecutionError(
+                        "Specialist LLM failed Groq JSON schema validation "
+                        "(json_validate_failed)."
+                    )
+                    if retry_permitted:
+                        attempt_messages = [
+                            *messages,
+                            HumanMessage(content=_SCHEMA_REPAIR_INSTRUCTION),
+                        ]
+                        continue
+                    raise last_error from None
+                if type(exc).__name__ == "BadRequestError":
+                    status_code, err_code, err_type = _extract_groq_error_diagnostics(exc)
+                    logger.warning(
+                        "Specialist LLM invocation failed (BadRequestError, "
+                        "status=%s, code=%s, type=%s, attempt=%d/%d, retry_permitted=False)",
+                        status_code,
+                        err_code,
+                        err_type,
+                        attempt + 1,
+                        self._max_parse_retries + 1,
+                    )
+                else:
+                    logger.warning(
+                        "Specialist LLM invocation failed (%s)",
+                        type(exc).__name__,
+                    )
                 raise SpecialistExecutionError(
                     f"Specialist LLM invocation failed ({type(exc).__name__})"
                 ) from None

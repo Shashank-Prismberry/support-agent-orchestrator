@@ -5,7 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -47,6 +48,21 @@ class HitlDecisionInProgressError(RuntimeError):
     """Raised when another worker or callback currently holds the decision claim."""
 
 
+class HitlDecisionValidatePayload(BaseModel):
+    """Non-mutating pre-dispatch HITL correlation validation payload."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    decision: Literal["approved", "rejected"] = "approved"
+    invoice_id: UUID
+    amount: Decimal = Field(gt=Decimal("0"))
+    org_id: UUID
+    job_id: UUID | None = None
+    execution_id: UUID | None = None
+    thread_id: UUID | None = None
+    mode: ConversationChannel | None = None
+
+
 class HitlDecisionPayload(BaseModel):
     """Canonical Backend HITL decision payload delivered via HTTP webhook or Redis Stream."""
 
@@ -66,6 +82,7 @@ class HitlDecisionPayload(BaseModel):
     thread_id: UUID
     mode: ConversationChannel | None = None
     decided_at: str | None = None
+    expires_at: int | None = None
 
     @model_validator(mode="after")
     def _validate_decision_token(self) -> HitlDecisionPayload:
@@ -144,6 +161,8 @@ class HitlDecisionCoordinator:
         lock_ttl_seconds: int = DEFAULT_HITL_LOCK_TTL_SECONDS,
         lock_renew_interval_seconds: float = 30.0,
         done_ttl_seconds: int = DEFAULT_HITL_DECISION_TTL_SECONDS,
+        clock: Callable[[], float] = time.time,
+        require_approval_expiry: bool = False,
     ) -> None:
         if session_orchestrator is None and job_processor is None:
             raise ValueError("Either session_orchestrator or job_processor must be provided.")
@@ -157,9 +176,36 @@ class HitlDecisionCoordinator:
             max(0.02, lock_ttl_seconds / 3.0),
         )
         self._done_ttl_seconds = done_ttl_seconds
+        self._clock = clock
+        self._require_approval_expiry = require_approval_expiry
+
+    def _validate_approval_expiry(self, payload: HitlDecisionPayload) -> None:
+        """Fail closed when an approved HITL decision has expired or lacks required expiry."""
+        if payload.decision != "approved":
+            return
+        now = int(self._clock())
+        has_expiry = False
+        if payload.expires_at is not None:
+            if isinstance(payload.expires_at, bool) or payload.expires_at <= 0:
+                raise HitlDecisionValidationError("Invalid HITL approval expiry")
+            if payload.expires_at <= now:
+                raise HitlDecisionValidationError("HITL approval has expired")
+            has_expiry = True
+
+        if payload.approval_token:
+            parts = payload.approval_token.strip().split(".")
+            if len(parts) == 3 and parts[0].isdigit():
+                token_expiry = int(parts[0])
+                if token_expiry <= now:
+                    raise HitlDecisionValidationError("HITL approval token has expired")
+                has_expiry = True
+
+        if not has_expiry and self._require_approval_expiry:
+            raise HitlDecisionValidationError("HITL approval expiry is required")
 
     async def process_decision(self, payload: HitlDecisionPayload) -> HitlDecisionOutcome:
         """Validate correlation, deduplicate atomically, and resume paused execution once."""
+        self._validate_approval_expiry(payload)
         decision_key = str(payload.decision_id)
         done_key = f"{HITL_DECISION_DONE_PREFIX}{decision_key}"
         exec_done_key = f"{HITL_EXEC_DONE_PREFIX}{payload.org_id}:{payload.execution_id}"
@@ -336,9 +382,16 @@ class HitlDecisionCoordinator:
             return True
         return False
 
+    async def validate_decision_correlation(
+        self,
+        payload: HitlDecisionValidatePayload | HitlDecisionPayload,
+    ) -> ConversationChannel | None:
+        """Verify HITL decision correlation without acquiring locks or mutating state."""
+        return await self._validate_job_correlation(payload)
+
     async def _validate_job_correlation(
         self,
-        payload: HitlDecisionPayload,
+        payload: HitlDecisionValidatePayload | HitlDecisionPayload,
     ) -> ConversationChannel | None:
         if payload.job_id is None:
             return payload.mode
@@ -357,9 +410,11 @@ class HitlDecisionCoordinator:
 
         if job_ctx.get("org_id") != str(payload.org_id):
             raise HitlCorrelationError("Organization mismatch for HITL decision")
-        if job_ctx.get("execution_id") != str(payload.execution_id):
+        if payload.execution_id is not None and job_ctx.get("execution_id") != str(
+            payload.execution_id
+        ):
             raise HitlCorrelationError("Execution mismatch for HITL decision")
-        if job_ctx.get("thread_id") != str(payload.thread_id):
+        if payload.thread_id is not None and job_ctx.get("thread_id") != str(payload.thread_id):
             raise HitlCorrelationError("Thread mismatch for HITL decision")
 
         stored_invoice = job_ctx.get("invoice_id")

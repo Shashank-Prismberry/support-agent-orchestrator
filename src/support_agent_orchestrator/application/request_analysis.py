@@ -80,6 +80,19 @@ class RequestAnalysisService:
             raise InvalidRequestAnalysisOutputError(
                 "The request analyzer returned invalid output"
             ) from None
+
+        distinct_specialists = tuple(dict.fromkeys(analysis.required_specialists))
+        effective_mode = "deep" if len(distinct_specialists) > 1 else analysis.mode
+        if (
+            distinct_specialists != analysis.required_specialists
+            or effective_mode != analysis.mode
+        ):
+            analysis = RequestAnalysis(
+                mode=effective_mode,
+                intent=analysis.intent,
+                requested_outcomes=analysis.requested_outcomes,
+                required_specialists=distinct_specialists,
+            )
         return AnalyzedRequest(analysis=analysis, request=analyzer_input)
 
 

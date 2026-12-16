@@ -31,7 +31,9 @@ class RequestAnalysisInput:
         if len(self.current_request) > MAX_CURRENT_REQUEST_CHARACTERS:
             raise ValueError("Current request exceeds the size limit")
 
-        if not isinstance(self.conversation_context, tuple):
+        if isinstance(self.conversation_context, list):
+            object.__setattr__(self, "conversation_context", tuple(self.conversation_context))
+        elif not isinstance(self.conversation_context, tuple):
             raise TypeError("Conversation context must be a tuple of routing messages")
         if len(self.conversation_context) > MAX_CONTEXT_MESSAGES:
             raise ValueError("Conversation context exceeds the message limit")

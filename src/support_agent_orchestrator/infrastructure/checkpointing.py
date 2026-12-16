@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy.engine import make_url
@@ -28,6 +29,33 @@ REQUIRED_CHECKPOINT_TABLES: tuple[str, ...] = (
     "checkpoint_blobs",
     "checkpoint_writes",
 )
+
+ALLOWED_CHECKPOINT_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
+    ("support_agent_orchestrator.application.planning", "PlanningResult"),
+    ("support_agent_orchestrator.application.request_analysis", "AnalyzedRequest"),
+    ("support_agent_orchestrator.domain.account_memory", "AccountPreference"),
+    ("support_agent_orchestrator.domain.aggregation", "AggregatedEvidence"),
+    ("support_agent_orchestrator.domain.aggregation", "AggregatedExecutionOutcome"),
+    ("support_agent_orchestrator.domain.aggregation", "TaskOutcomeSummary"),
+    ("support_agent_orchestrator.domain.context", "TrustedUserContext"),
+    ("support_agent_orchestrator.domain.execution", "DagExecutionState"),
+    ("support_agent_orchestrator.domain.execution", "EvidenceRef"),
+    ("support_agent_orchestrator.domain.execution", "PendingApprovalOperation"),
+    ("support_agent_orchestrator.domain.execution", "TaskResult"),
+    ("support_agent_orchestrator.domain.planning", "ClarificationQuestion"),
+    ("support_agent_orchestrator.domain.planning", "PlanProposal"),
+    ("support_agent_orchestrator.domain.planning", "PlannedTask"),
+    ("support_agent_orchestrator.domain.planning", "TaskCondition"),
+    ("support_agent_orchestrator.domain.planning", "ValidatedPlan"),
+    ("support_agent_orchestrator.domain.request_analysis", "RequestAnalysis"),
+    ("support_agent_orchestrator.ports.analysis", "RequestAnalysisInput"),
+    ("support_agent_orchestrator.ports.routing", "RoutingMessage"),
+)
+
+
+def create_checkpoint_serializer() -> JsonPlusSerializer:
+    """Create a JsonPlusSerializer with explicit allowlisted Orchestrator state types."""
+    return JsonPlusSerializer(allowed_msgpack_modules=ALLOWED_CHECKPOINT_MSGPACK_MODULES)
 
 
 async def verify_checkpoint_tables(pool: AsyncConnectionPool) -> None:
@@ -122,7 +150,10 @@ class PostgresCheckpointerManager:
             return self._saver
         await self._pool.open(wait=True)
         try:
-            saver = AsyncPostgresSaver(conn=self._pool)
+            saver = AsyncPostgresSaver(
+                conn=self._pool,
+                serde=create_checkpoint_serializer(),
+            )
             if setup:
                 await saver.setup()
             else:

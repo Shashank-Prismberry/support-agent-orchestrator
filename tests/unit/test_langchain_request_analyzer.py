@@ -151,3 +151,122 @@ async def test_provider_and_timeout_errors_raise_safe_error_without_secrets(
 
     assert "gsk_secret_do_not_leak" not in str(exc_info.value)
     assert "gsk_secret_do_not_leak" not in caplog.text
+
+
+async def test_domain_aware_classification_cases() -> None:
+    """Tests A-E: billing-only, triage+billing, knowledge+billing, conversational, context."""
+    cases = [
+        (
+            RequestAnalysisInput(current_request="Check the status of invoice A and invoice B."),
+            {
+                "mode": "quick",
+                "intent": "billing",
+                "requested_outcomes": ["Check invoice A", "Check invoice B"],
+                "required_specialists": ["billing"],
+            },
+            RequestAnalysis(
+                mode="quick",
+                intent="billing",
+                requested_outcomes=("Check invoice A", "Check invoice B"),
+                required_specialists=("billing",),
+            ),
+        ),
+        (
+            RequestAnalysisInput(
+                current_request=(
+                    "Retrieve all support tickets for customer Alice and prepare a $125 refund "
+                    "for a duplicate charge."
+                )
+            ),
+            {
+                "mode": "deep",
+                "intent": "mixed",
+                "requested_outcomes": ["Retrieve tickets for Alice", "Prepare $125 refund"],
+                "required_specialists": ["triage", "billing"],
+            },
+            RequestAnalysis(
+                mode="deep",
+                intent="mixed",
+                requested_outcomes=("Retrieve tickets for Alice", "Prepare $125 refund"),
+                required_specialists=("triage", "billing"),
+            ),
+        ),
+        (
+            RequestAnalysisInput(
+                current_request=(
+                    "Find the refund policy and check whether invoice A qualifies for a refund."
+                )
+            ),
+            {
+                "mode": "deep",
+                "intent": "mixed",
+                "requested_outcomes": ["Find refund policy", "Check invoice A eligibility"],
+                "required_specialists": ["knowledge", "billing"],
+            },
+            RequestAnalysis(
+                mode="deep",
+                intent="mixed",
+                requested_outcomes=("Find refund policy", "Check invoice A eligibility"),
+                required_specialists=("knowledge", "billing"),
+            ),
+        ),
+        (
+            RequestAnalysisInput(current_request="Explain what a refund means."),
+            {
+                "mode": "conversational",
+                "intent": "general_support",
+                "requested_outcomes": ["Explain what a refund means"],
+                "required_specialists": [],
+            },
+            RequestAnalysis(
+                mode="conversational",
+                intent="general_support",
+                requested_outcomes=("Explain what a refund means",),
+                required_specialists=(),
+            ),
+        ),
+        (
+            RequestAnalysisInput(
+                current_request="Can you refund that charge?",
+                conversation_context=(
+                    RoutingMessage(role="human", content="I was double-charged on invoice A."),
+                ),
+            ),
+            {
+                "mode": "context",
+                "intent": "billing",
+                "requested_outcomes": ["Refund invoice A charge"],
+                "required_specialists": ["billing"],
+            },
+            RequestAnalysis(
+                mode="context",
+                intent="billing",
+                requested_outcomes=("Refund invoice A charge",),
+                required_specialists=("billing",),
+            ),
+        ),
+    ]
+
+    for req, wire_dict, expected in cases:
+        fake_model = _FakeChatModel(_FakeStructuredModel(response=wire_dict))
+        analyzer = LangChainRequestAnalyzer(chat_model=fake_model)  # type: ignore[arg-type]
+        result = await analyzer.analyze(req)
+        assert result == expected
+
+
+async def test_groq_oss_model_uses_strict_json_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Groq GPT-OSS models bind _RequestAnalysisWire with method='json_schema', strict=True."""
+    from langchain_groq import ChatGroq
+
+    captured: list[dict[str, Any]] = []
+    model = ChatGroq(model="openai/gpt-oss-20b", api_key="test-key")  # type: ignore[arg-type]
+
+    def _fake_with_structured_output(self: Any, schema: Any, **kwargs: Any) -> Any:
+        captured.append({"schema": schema, **kwargs})
+        return _FakeStructuredModel()
+
+    monkeypatch.setattr(ChatGroq, "with_structured_output", _fake_with_structured_output)
+    LangChainRequestAnalyzer(chat_model=model)
+    assert len(captured) == 1
+    assert captured[0]["method"] == "json_schema"
+    assert captured[0]["strict"] is True

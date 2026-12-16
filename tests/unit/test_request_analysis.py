@@ -366,3 +366,71 @@ async def test_service_rejects_oversized_current_request_safely() -> None:
         await RequestAnalysisService(analyzer).analyze("x" * 4_001)
 
     assert analyzer.received is None
+
+
+@pytest.mark.asyncio
+async def test_service_promotes_quick_or_context_to_deep_for_multi_specialists() -> None:
+    """Guardrail F & G: >1 distinct required specialist forces effective mode='deep'."""
+    for raw_mode in ("quick", "context", "deep"):
+        analyzer = FakeAnalyzer(
+            RequestAnalysis(
+                mode=raw_mode,
+                intent="mixed",
+                requested_outcomes=(
+                    "Retrieve all support tickets for customer Alice",
+                    "Prepare a $125 refund for a duplicate charge",
+                ),
+                required_specialists=("triage", "billing"),
+            )
+        )
+        result = await RequestAnalysisService(analyzer).analyze("Retrieve tickets and refund")
+        assert result.mode == "deep"
+        assert result.required_specialists == ("triage", "billing")
+
+
+@pytest.mark.asyncio
+async def test_service_does_not_force_deep_for_single_or_duplicate_specialist() -> None:
+    """Guardrail H & I: multiple outcomes with 1 distinct specialist keep non-deep mode."""
+    analyzer_single = FakeAnalyzer(
+        RequestAnalysis(
+            mode="quick",
+            intent="billing",
+            requested_outcomes=("Check invoice A", "Check invoice B"),
+            required_specialists=("billing",),
+        )
+    )
+    res_single = await RequestAnalysisService(analyzer_single).analyze("Check A and B")
+    assert res_single.mode == "quick"
+    assert res_single.required_specialists == ("billing",)
+
+    analyzer_dup = FakeAnalyzer(
+        RequestAnalysis(
+            mode="context",
+            intent="billing",
+            requested_outcomes=("Check invoice A", "Check invoice B"),
+            required_specialists=("billing", "billing"),
+        )
+    )
+    res_dup = await RequestAnalysisService(analyzer_dup).analyze("Check A and B too")
+    assert res_dup.mode == "context"
+    assert res_dup.required_specialists == ("billing",)
+
+
+def test_request_analysis_rejects_invalid_specialist_and_preserves_legacy_default() -> None:
+    """Guardrail J & backward compatibility: invalid specialist fails; omitted defaults to ()."""
+    with pytest.raises(ValidationError):
+        RequestAnalysis(
+            mode="quick",
+            intent="billing",
+            requested_outcomes=("Check invoice",),
+            required_specialists=("finance_admin",),  # type: ignore[arg-type]
+        )
+
+    legacy = RequestAnalysis.model_validate(
+        {
+            "mode": "quick",
+            "intent": "billing",
+            "requested_outcomes": ("Check invoice",),
+        }
+    )
+    assert legacy.required_specialists == ()

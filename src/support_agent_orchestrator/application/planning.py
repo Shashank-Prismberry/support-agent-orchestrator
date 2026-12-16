@@ -27,6 +27,10 @@ class PlannerProviderError(RuntimeError):
     """Raised when the injected Planner fails, without exposing provider details."""
 
 
+class PlannerStructuredOutputError(PlannerProviderError):
+    """Raised when the Planner exhausts structured-output parsing or schema validation."""
+
+
 class InvalidPlanProposalError(RuntimeError):
     """Raised when the Planner returns a malformed proposal."""
 
@@ -79,13 +83,16 @@ class PlanningService:
         if not isinstance(planning_input, PlanningInput):
             raise TypeError("Planning service requires a validated planning input")
 
-        provider_failed = False
         proposal: object = None
         try:
             proposal = await self._planner.plan(planning_input)
+        except PlannerStructuredOutputError:
+            raise
+        except InvalidPlanProposalError:
+            raise PlannerStructuredOutputError(
+                "The planning provider returned invalid structured output"
+            ) from None
         except Exception:
-            provider_failed = True
-        if provider_failed:
             raise PlannerProviderError("The planning provider failed") from None
 
         try:

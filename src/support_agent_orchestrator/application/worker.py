@@ -34,6 +34,11 @@ from support_agent_orchestrator.application.ingress import (
     RequestGraphInvoker,
     SessionTurnOrchestrator,
 )
+from support_agent_orchestrator.application.planning import (
+    InvalidPlanProposalError,
+    PlannerStructuredOutputError,
+    PlanValidationError,
+)
 from support_agent_orchestrator.application.session_orchestration import (
     DuplicateExecutionNotReplayableError,
     MissingAssistantResponseError,
@@ -427,6 +432,9 @@ class RedisChatJobProcessor:
             )
         except (
             SpecialistExecutionError,
+            PlannerStructuredOutputError,
+            InvalidPlanProposalError,
+            PlanValidationError,
             MissingAssistantResponseError,
             ValueError,
             TypeError,

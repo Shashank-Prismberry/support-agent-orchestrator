@@ -6,6 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
 RequestMode = Literal["conversational", "quick", "context", "deep"]
 RequestIntent = Literal["general_support", "knowledge", "billing", "mixed"]
+SpecialistDomain = Literal["triage", "knowledge", "billing"]
 
 _RequestedOutcome = Annotated[
     str,
@@ -21,3 +22,4 @@ class RequestAnalysis(BaseModel):
     mode: RequestMode
     intent: RequestIntent
     requested_outcomes: tuple[_RequestedOutcome, ...] = Field(min_length=1, max_length=10)
+    required_specialists: tuple[SpecialistDomain, ...] = Field(default=(), max_length=10)

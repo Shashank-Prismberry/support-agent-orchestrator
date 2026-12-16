@@ -391,6 +391,7 @@ async def production_worker_lifespan(
                     session_orchestrator=session_orchestrator,
                     job_processor=processor,
                     worker_id=hitl_consumer_id,
+                    require_approval_expiry=True,
                 )
                 hitl_processor = HitlDecisionStreamProcessor(
                     transport=redis_transport,

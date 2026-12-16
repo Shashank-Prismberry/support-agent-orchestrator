@@ -11,6 +11,11 @@ from langchain_core.exceptions import OutputParserException
 from langchain_core.messages import HumanMessage
 from langchain_groq import ChatGroq
 
+from support_agent_orchestrator.application.planning import (
+    InvalidPlanProposalError,
+    PlannerProviderError,
+    PlannerStructuredOutputError,
+)
 from support_agent_orchestrator.application.session_orchestration import (
     DuplicateExecutionNotReplayableError,
 )
@@ -392,3 +397,202 @@ async def test_worker_transient_failure_remains_retryable_until_dlq() -> None:
     assert len(transport.acked) == 1
     assert await transport.has_terminal_result(job_id) is True
     assert transport.events[job_id][-1].type == "error"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        PlannerStructuredOutputError("The planning provider returned invalid structured output"),
+        InvalidPlanProposalError("The Planner returned an invalid proposal"),
+    ],
+)
+async def test_worker_permanent_planner_errors_emit_terminal_error_and_ack(
+    exc: BaseException,
+) -> None:
+    transport = _FakeRedisTransport()
+    orch = _StubSessionOrchestrator([exc])
+    processor = RedisChatJobProcessor(transport=transport, session_orchestrator=orch)  # type: ignore[arg-type]
+    job_id, fields = _sample_job_fields("copilot")
+
+    outcome = await processor.process_entry("5-0", fields)
+    assert outcome == "failed"
+    assert len(transport.acked) == 1
+    assert await transport.has_terminal_result(job_id) is True
+    events = transport.events[job_id]
+    assert [e.type for e in events] == ["status", "error"]
+    assert events[-1].data["code"] == "INTERNAL_ERROR"
+
+
+async def test_worker_transient_planner_provider_error_remains_retryable_in_pel() -> None:
+    transport = _FakeRedisTransport()
+    orch = _StubSessionOrchestrator([PlannerProviderError("The planning provider failed")])
+    processor = RedisChatJobProcessor(
+        transport=transport,
+        session_orchestrator=orch,  # type: ignore[arg-type]
+        max_delivery_attempts=3,
+    )
+    job_id, fields = _sample_job_fields("copilot")
+    transport.delivery_counts["6-0"] = 1
+
+    with pytest.raises(PlannerProviderError):
+        await processor.process_entry("6-0", fields)
+    assert transport.acked == []
+    assert await transport.has_terminal_result(job_id) is False
+
+
+class BadRequestError(Exception):
+    """Minimal BadRequestError double matching Groq's exception shape."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int = 400,
+        body: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.body = body
+
+
+async def test_specialist_generator_retries_groq_json_validate_failed_and_recovers(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    err = BadRequestError(
+        "Failed to validate JSON. Please adjust your prompt.",
+        status_code=400,
+        body={
+            "error": {
+                "message": "Failed to validate JSON.",
+                "type": "invalid_request_error",
+                "code": "json_validate_failed",
+                "failed_generation": "SECRET_RAW_MODEL_OUTPUT",
+            }
+        },
+    )
+    model = _StubChatModel(
+        [
+            err,
+            _SpecialistDecisionWire(
+                decision="call_tool",
+                tool_name="issue_refund",
+                arguments_json=(
+                    '{"invoice_id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f", '
+                    '"amount": 125.0, "reason": "duplicate billing"}'
+                ),
+            ),
+        ]
+    )
+    gen = LangChainSpecialistGenerator(specialist="billing", chat_model=model)  # type: ignore[arg-type]
+    with caplog.at_level("WARNING"):
+        res = await gen.generate(_generation_request("Refund $125.00 for duplicate billing"))
+
+    assert isinstance(res, dict) and res["tool_name"] == "issue_refund"
+    assert len(model.runnable.calls) == 2
+    assert isinstance(model.runnable.calls[1][-1], HumanMessage)
+    assert "_SpecialistDecisionWire" in model.runnable.calls[1][-1].content
+    assert "json_validate_failed" in caplog.text
+    assert "retry_permitted=True" in caplog.text
+    assert "SECRET_RAW_MODEL_OUTPUT" not in caplog.text
+
+
+async def test_specialist_generator_json_validate_failed_exhausts_bounded_retries() -> None:
+    err = BadRequestError(
+        "Failed to validate JSON.",
+        status_code=400,
+        body={"error": {"type": "invalid_request_error", "code": "json_validate_failed"}},
+    )
+    model = _StubChatModel(
+        [
+            err,
+            err,
+            _SpecialistDecisionWire(decision="respond", response_text="Should never be reached"),
+        ]
+    )
+    gen = LangChainSpecialistGenerator(
+        specialist="billing",
+        chat_model=model,  # type: ignore[arg-type]
+        max_parse_retries=1,
+    )
+    with pytest.raises(SpecialistExecutionError, match="json_validate_failed"):
+        await gen.generate(_generation_request())
+    assert len(model.runnable.calls) == 2
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"error": {"type": "invalid_request_error", "code": "context_length_exceeded"}},
+        None,
+        "malformed-non-dict-body",
+    ],
+)
+async def test_specialist_generator_does_not_retry_unrelated_or_malformed_bad_request(
+    body: Any,
+) -> None:
+    err = BadRequestError("Provider rejected request", status_code=400, body=body)
+    model = _StubChatModel(
+        [
+            err,
+            _SpecialistDecisionWire(decision="respond", response_text="Should never be reached"),
+        ]
+    )
+    gen = LangChainSpecialistGenerator(specialist="billing", chat_model=model)  # type: ignore[arg-type]
+    with pytest.raises(SpecialistExecutionError, match="BadRequestError"):
+        await gen.generate(_generation_request())
+    assert len(model.runnable.calls) == 1
+
+
+async def test_specialist_generator_preserves_tool_use_failed_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    err = BadRequestError(
+        "Tool choice is none, but model called a tool",
+        status_code=400,
+        body={"error": {"type": "invalid_request_error", "code": "tool_use_failed"}},
+    )
+    model = ChatGroq(model="openai/gpt-oss-20b", api_key="test-key")  # type: ignore[arg-type]
+    strict_calls: list[list[Any]] = []
+    fc_calls: list[list[Any]] = []
+
+    class _StrictStub:
+        async def ainvoke(self, messages: list[Any]) -> Any:
+            strict_calls.append(list(messages))
+            raise err
+
+    class _FcStub:
+        async def ainvoke(self, messages: list[Any]) -> Any:
+            fc_calls.append(list(messages))
+            return _SpecialistDecisionWire(
+                decision="respond",
+                response_text="Fallback succeeded.",
+            )
+
+    def _fake_with_structured_output(self: Any, schema: Any, **kwargs: Any) -> Any:
+        if kwargs.get("method") == "function_calling":
+            return _FcStub()
+        return _StrictStub()
+
+    monkeypatch.setattr(ChatGroq, "with_structured_output", _fake_with_structured_output)
+    gen = LangChainSpecialistGenerator(specialist="billing", chat_model=model)
+    out = await gen.generate(_generation_request())
+    assert out == "Fallback succeeded."
+    assert len(strict_calls) == 1
+    assert len(fc_calls) == 1
+
+
+async def test_specialist_generator_preserves_output_parser_exception_retry() -> None:
+    model = _StubChatModel(
+        [
+            OutputParserException("Parse failure"),
+            _SpecialistDecisionWire(
+                decision="respond",
+                response_text="Recovered from parse error.",
+            ),
+        ]
+    )
+    gen = LangChainSpecialistGenerator(specialist="billing", chat_model=model)  # type: ignore[arg-type]
+    out = await gen.generate(_generation_request())
+    assert out == "Recovered from parse error."
+    assert len(model.runnable.calls) == 2
+    assert "_SpecialistDecisionWire" in model.runnable.calls[1][-1].content
