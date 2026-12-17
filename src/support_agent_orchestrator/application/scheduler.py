@@ -87,6 +87,14 @@ def _evaluate_task_condition(
             )
         return "satisfied", None
 
+    if cond.kind == "empty_output":
+        if dep_result.is_empty_result or not dep_result.structured_outputs:
+            return "satisfied", None
+        return (
+            "not_satisfied",
+            f"Skipped because '{cond.source_task_id}' already found matching records.",
+        )
+
     if cond.kind in ("field_equals", "field_not_equals"):
         if dep_result.is_empty_result or not dep_result.structured_outputs:
             return (

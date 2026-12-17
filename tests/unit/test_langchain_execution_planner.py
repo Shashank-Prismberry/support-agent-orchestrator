@@ -744,3 +744,64 @@ async def test_synthetic_mixed_domain_request_plans_triage_and_billing_without_e
     assert plan_result.disposition == "ready"
     assert plan_result.plan is not None
     assert {t.specialist for t in plan_result.plan.tasks} == {"triage", "billing"}
+
+
+async def test_planner_retries_once_on_groq_json_validate_failed_and_succeeds() -> None:
+    """Transient Groq json_validate_failed triggers bounded repair retry and succeeds."""
+
+    class BadRequestError(Exception):
+        def __init__(self) -> None:
+            super().__init__("Error code: 400 - json_validate_failed")
+            self.status_code = 400
+            self.body = {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "json_validate_failed",
+                    "message": "Failed to validate JSON. Please adjust your prompt.",
+                }
+            }
+
+    valid_plan = {
+        "disposition": "ready",
+        "tasks": [
+            {
+                "task_id": "task_1",
+                "specialist": "triage",
+                "objective": "Search unresolved internet tickets",
+                "expected_outputs": ["tickets"],
+                "depends_on": [],
+                "condition": None,
+            }
+        ],
+        "clarification_question": None,
+    }
+    seq = _SequentialStructuredModel([BadRequestError(), valid_plan])
+    planner = LangChainExecutionPlanner(chat_model=_FakeChatModel(seq))  # type: ignore[arg-type]
+
+    proposal = await planner.plan(_planning_input("Check unresolved internet tickets"))
+    assert proposal.disposition == "ready"
+    assert len(seq.calls) == 2
+    assert len(seq.calls[1]) == 3
+
+
+async def test_planner_does_not_retry_other_bad_request_errors() -> None:
+    """Non-json_validate_failed BadRequestError fails immediately without retry."""
+
+    class BadRequestError(Exception):
+        def __init__(self) -> None:
+            super().__init__("Error code: 400 - invalid_api_key")
+            self.status_code = 400
+            self.body = {
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": "invalid_request_error",
+                    "message": "Other 400 error",
+                }
+            }
+
+    seq = _SequentialStructuredModel([BadRequestError()])
+    planner = LangChainExecutionPlanner(chat_model=_FakeChatModel(seq))  # type: ignore[arg-type]
+
+    with pytest.raises(PlannerProviderError, match="BadRequestError"):
+        await planner.plan(_planning_input("Check unresolved internet tickets"))
+    assert len(seq.calls) == 1

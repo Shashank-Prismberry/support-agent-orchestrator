@@ -376,7 +376,11 @@ def _planning_node(service: PlanningService) -> Callable[[_WorkflowState], objec
         )
         planning_result = await service.plan(planning_input)
         updates: dict[str, object] = {"planning_result": planning_result}
-        if planning_result.disposition == "unsupported":
+        if planning_result.disposition == "clarification_required":
+            if not planning_result.clarification_question:
+                raise ValueError("Clarification planning result has no question")
+            updates["messages"] = [AIMessage(content=planning_result.clarification_question)]
+        elif planning_result.disposition == "unsupported":
             if planning_result.message is None:
                 raise ValueError("Unsupported planning result has no safe message")
             updates["messages"] = [AIMessage(content=planning_result.message)]

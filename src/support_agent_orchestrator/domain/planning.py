@@ -66,7 +66,13 @@ ClarificationQuestion = Annotated[
     str,
     StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=500),
 ]
-ConditionKind = Literal["non_empty_output", "field_equals", "field_not_equals", "refund_eligible"]
+ConditionKind = Literal[
+    "non_empty_output",
+    "empty_output",
+    "field_equals",
+    "field_not_equals",
+    "refund_eligible",
+]
 ConditionFieldName = Annotated[
     str,
     StringConstraints(strict=True, strip_whitespace=True, min_length=1, max_length=64),

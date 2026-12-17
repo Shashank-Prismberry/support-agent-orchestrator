@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from support_agent_orchestrator.application.planning import (
     UNSUPPORTED_PLANNING_MESSAGE,
@@ -12,6 +13,9 @@ from support_agent_orchestrator.application.request_analysis import (
     RequestAnalyzerProviderError,
 )
 from support_agent_orchestrator.application.scheduler import DagScheduler
+from support_agent_orchestrator.application.session_orchestration import (
+    extract_final_assistant_response,
+)
 from support_agent_orchestrator.application.specialists import build_specialist_nodes
 from support_agent_orchestrator.application.supervisor import (
     InvalidTrustedContextError,
@@ -707,6 +711,8 @@ async def test_clarification_required_bypasses_dag_executor(trusted_context, use
     assert result.clarification_question == "Which ticket number?"
     assert result.plan is None
     assert result.dag_execution is None
+    assert isinstance(result.state["messages"][-1], AIMessage)
+    assert extract_final_assistant_response(result) == "Which ticket number?"
     assert set(result.state.keys()) == {
         "messages",
         "user_context",
@@ -744,6 +750,8 @@ async def test_unsupported_planner_result_bypasses_dag_executor(
     assert result.disposition == "unsupported"
     assert result.plan is None
     assert result.dag_execution is None
+    assert isinstance(result.state["messages"][-1], AIMessage)
+    assert extract_final_assistant_response(result) == UNSUPPORTED_PLANNING_MESSAGE
     assert set(result.state.keys()) == {
         "messages",
         "user_context",

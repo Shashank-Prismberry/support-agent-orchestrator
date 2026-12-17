@@ -697,7 +697,8 @@ async def test_deep_clarification_returns_question_without_plan_or_execution(
     assert result.disposition == "clarification_required"
     assert result.clarification_question == question
     assert result.plan is None
-    assert len(result.state["messages"]) == 1
+    assert len(result.state["messages"]) == 2
+    assert result.state["messages"][-1].content == question
     assert analyzer.calls == planner.calls == planning_service.calls == 1
     assert router.calls == 0
     assert sum(node._generator.calls for node in specialists.values()) == 0
