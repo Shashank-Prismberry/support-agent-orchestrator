@@ -17,6 +17,12 @@ if "TEST_DATABASE_URL" not in os.environ:
     if _root_test_db_url:
         os.environ["TEST_DATABASE_URL"] = _root_test_db_url
 
+if os.getenv("USE_RDS", "true").strip().lower() in ("false", "0", "no"):
+    os.environ["TEST_DATABASE_URL"] = os.getenv(
+        "LOCAL_TEST_DATABASE_URL",
+        "postgresql+asyncpg://orchestrator_user:orchestrator_pass@localhost:5433/orchestrator_test_db",
+    )
+
 
 @pytest.fixture
 def trusted_context() -> TrustedUserContext:

@@ -8,7 +8,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from support_agent_orchestrator.config.settings import ROOT_ENV_FILE, Settings
+from support_agent_orchestrator.config.settings import ROOT_ENV_FILE, MigrationSettings, Settings
 from support_agent_orchestrator.infrastructure import database
 
 VALID_DATABASE_URL = "postgresql+asyncpg://agent:example@localhost:5432/orchestrator_db"
@@ -166,3 +166,25 @@ async def test_engine_disposal_calls_pool_dispose() -> None:
     await database.dispose_database_engine(engine)
 
     engine.dispose.assert_awaited_once_with()
+
+
+def test_use_rds_toggle_routes_settings_and_migrations_to_local_db() -> None:
+    rds_settings = Settings(_env_file=None, USE_RDS=True, database_url=VALID_DATABASE_URL)
+    assert rds_settings.database_url.get_secret_value() == VALID_DATABASE_URL
+
+    local_url = "postgresql+asyncpg://orchestrator_user:orchestrator_pass@localhost:5433/orchestrator_db"
+    local_settings = Settings(
+        _env_file=None,
+        USE_RDS=False,
+        database_url=VALID_DATABASE_URL,
+        LOCAL_DATABASE_URL=local_url,
+    )
+    assert local_settings.database_url.get_secret_value() == local_url
+
+    mig_local = MigrationSettings(
+        _env_file=None,
+        USE_RDS=False,
+        AGENT_MIGRATION_DATABASE_URL=VALID_DATABASE_URL,
+        LOCAL_AGENT_MIGRATION_DATABASE_URL=local_url,
+    )
+    assert mig_local.database_url.get_secret_value() == local_url

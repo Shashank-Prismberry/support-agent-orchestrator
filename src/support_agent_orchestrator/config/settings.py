@@ -37,7 +37,12 @@ class Settings(BaseSettings):
 
     model_config = SETTINGS_CONFIG
 
+    use_rds: bool = Field(default=True, validation_alias="USE_RDS")
     database_url: SecretStr
+    local_database_url: str = Field(
+        default="postgresql+asyncpg://orchestrator_user:orchestrator_pass@localhost:5433/orchestrator_db",
+        validation_alias="LOCAL_DATABASE_URL",
+    )
     max_concurrency: int = Field(default=3, ge=1, le=10)
     task_timeout_seconds: float = Field(default=30.0, gt=0.0)
     workflow_deadline_seconds: float = Field(default=120.0, gt=0.0)
@@ -141,6 +146,11 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def validate_lock_timings(self) -> "Settings":
+        if not self.use_rds:
+            self.database_url = _validate_agent_database_url(
+                SecretStr(self.local_database_url),
+                setting_name="LOCAL_DATABASE_URL",
+            )
         if self.redis_lock_renew_interval_seconds >= self.redis_job_lock_ttl_seconds:
             raise ValueError(
                 "REDIS_LOCK_RENEW_INTERVAL_SECONDS must be strictly less than "
@@ -171,7 +181,12 @@ class MigrationSettings(BaseSettings):
 
     model_config = SETTINGS_CONFIG
 
+    use_rds: bool = Field(default=True, validation_alias="USE_RDS")
     database_url: SecretStr = Field(validation_alias="AGENT_MIGRATION_DATABASE_URL")
+    local_database_url: str = Field(
+        default="postgresql+asyncpg://orchestrator_user:orchestrator_pass@localhost:5433/orchestrator_db",
+        validation_alias="LOCAL_AGENT_MIGRATION_DATABASE_URL",
+    )
 
     @field_validator("database_url")
     @classmethod
@@ -182,6 +197,16 @@ class MigrationSettings(BaseSettings):
             value,
             setting_name="AGENT_MIGRATION_DATABASE_URL",
         )
+
+    @model_validator(mode="after")
+    def apply_local_database_toggle(self) -> "MigrationSettings":
+        """Route Alembic migrations to local Postgres when USE_RDS=false."""
+        if not self.use_rds:
+            self.database_url = _validate_agent_database_url(
+                SecretStr(self.local_database_url),
+                setting_name="LOCAL_AGENT_MIGRATION_DATABASE_URL",
+            )
+        return self
 
 
 def _validate_agent_database_url(value: SecretStr, *, setting_name: str) -> SecretStr:
