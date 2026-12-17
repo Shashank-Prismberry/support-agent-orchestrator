@@ -88,6 +88,7 @@ class SessionMemoryRepository(Protocol):
         scope: TrustedRequestScope,
         content: str,
         lease_owner: str | None = None,
+        ticket_id: UUID | None = None,
     ) -> None: ...
 
     async def mark_running(
@@ -215,6 +216,7 @@ class ConversationHistoryRepository(Protocol):
         org_id: UUID,
         user_id: UUID,
         mode: PersistedConversationChannel | None = None,
+        ticket_id: UUID | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> ConversationListPage: ...
@@ -226,6 +228,7 @@ class ConversationHistoryRepository(Protocol):
         user_id: UUID,
         conversation_id: str,
         mode: PersistedConversationChannel | None = None,
+        ticket_id: UUID | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> ConversationMessagesPage | None: ...

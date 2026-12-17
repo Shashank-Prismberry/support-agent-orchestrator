@@ -128,6 +128,7 @@ class _FakeConversationRepo(ConversationHistoryRepository):
         org_id: UUID,
         user_id: UUID,
         mode: PersistedConversationChannel | None = None,
+        ticket_id: UUID | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> ConversationListPage:
@@ -344,3 +345,176 @@ async def test_internal_conversation_endpoints_enforce_hmac_ownership_and_pagina
                     headers=_signed_headers("GET", msg_path),
                 )
             ).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_internal_conversations_supports_ticket_id_filter_and_metadata() -> None:
+    ticket_a = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+    ticket_b = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+    captured_calls: list[dict[str, object]] = []
+
+    class _TicketAwareRepo(_FakeConversationRepo):
+        async def list_conversations(
+            self,
+            *,
+            org_id: UUID,
+            user_id: UUID,
+            mode: PersistedConversationChannel | None = None,
+            ticket_id: UUID | None = None,
+            limit: int = 20,
+            offset: int = 0,
+        ) -> ConversationListPage:
+            captured_calls.append({"ticket_id": ticket_id, "mode": mode})
+            page = await super().list_conversations(
+                org_id=org_id,
+                user_id=user_id,
+                mode=mode,
+                ticket_id=ticket_id,
+                limit=limit,
+                offset=offset,
+            )
+            tagged = []
+            for item in page.items:
+                item_ticket = str(ticket_a) if item.mode == "copilot" else None
+                if ticket_id is not None and item_ticket != str(ticket_id):
+                    continue
+                tagged.append(item.model_copy(update={"ticket_id": item_ticket}))
+            return ConversationListPage(
+                items=tuple(tagged),
+                total=len(tagged),
+                limit=page.limit,
+                offset=page.offset,
+            )
+
+    replay = _InMemoryReplayTransport()
+    verifier = InternalServiceVerifier(
+        internal_service_key=SECRET,
+        replay_transport=replay,  # type: ignore[arg-type]
+    )
+    app = create_app(
+        request_service=AuthenticatedRequestService(
+            identity_resolver=_DummyIdentityResolver(),
+            graph=_DummyGraph(),
+        ),
+        checkpointer=InMemorySaver(),
+        readiness_check=lambda: __import__("asyncio").sleep(0, result=True),
+        internal_verifier=verifier,
+        conversation_repo=_TicketAwareRepo(),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            path = "/internal/conversations"
+            r_a = await client.get(
+                path,
+                params={
+                    "org_id": str(ORG_A),
+                    "user_id": str(BOB),
+                    "mode": "copilot",
+                    "ticket_id": str(ticket_a),
+                },
+                headers=_signed_headers("GET", path),
+            )
+            assert r_a.status_code == 200
+            assert len(r_a.json()["items"]) == 1
+            assert r_a.json()["items"][0]["ticket_id"] == str(ticket_a)
+
+            r_b = await client.get(
+                path,
+                params={
+                    "org_id": str(ORG_A),
+                    "user_id": str(BOB),
+                    "mode": "copilot",
+                    "ticket_id": str(ticket_b),
+                },
+                headers=_signed_headers("GET", path),
+            )
+            assert r_b.status_code == 200
+            assert r_b.json()["items"] == []
+            assert captured_calls == [
+                {"ticket_id": ticket_a, "mode": "copilot"},
+                {"ticket_id": ticket_b, "mode": "copilot"},
+            ]
+
+
+@pytest.mark.asyncio
+async def test_internal_conversation_messages_forwards_ticket_id_and_rejects_mismatch() -> None:
+    ticket_a = UUID("aaaaaaaa-1111-4111-8111-111111111111")
+    ticket_b = UUID("bbbbbbbb-2222-4222-8222-222222222222")
+    msg_calls: list[dict[str, object]] = []
+
+    class _TicketScopedMsgRepo(_FakeConversationRepo):
+        async def list_conversation_messages(
+            self,
+            *,
+            org_id: UUID,
+            user_id: UUID,
+            conversation_id: str,
+            mode: PersistedConversationChannel | None = None,
+            ticket_id: UUID | None = None,
+            limit: int = 100,
+            offset: int = 0,
+        ) -> ConversationMessagesPage | None:
+            msg_calls.append({"conversation_id": conversation_id, "ticket_id": ticket_id})
+            if ticket_id == ticket_b:
+                return None
+            return await super().list_conversation_messages(
+                org_id=org_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                mode=mode,
+                limit=limit,
+                offset=offset,
+            )
+
+    replay = _InMemoryReplayTransport()
+    verifier = InternalServiceVerifier(
+        internal_service_key=SECRET,
+        replay_transport=replay,  # type: ignore[arg-type]
+    )
+    app = create_app(
+        request_service=AuthenticatedRequestService(
+            identity_resolver=_DummyIdentityResolver(),
+            graph=_DummyGraph(),
+        ),
+        checkpointer=InMemorySaver(),
+        readiness_check=lambda: __import__("asyncio").sleep(0, result=True),
+        internal_verifier=verifier,
+        conversation_repo=_TicketScopedMsgRepo(),
+    )
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://testserver",
+        ) as client:
+            path = "/internal/conversations/33333333-cccc-4333-8333-333333333333/messages"
+            r_ok = await client.get(
+                path,
+                params={
+                    "org_id": str(ORG_A),
+                    "user_id": str(BOB),
+                    "mode": "copilot",
+                    "ticket_id": str(ticket_a),
+                },
+                headers=_signed_headers("GET", path),
+            )
+            assert r_ok.status_code == 200
+            assert len(r_ok.json()["messages"]) == 1
+
+            r_mismatch = await client.get(
+                path,
+                params={
+                    "org_id": str(ORG_A),
+                    "user_id": str(BOB),
+                    "mode": "copilot",
+                    "ticket_id": str(ticket_b),
+                },
+                headers=_signed_headers("GET", path),
+            )
+            assert r_mismatch.status_code == 404
+            assert msg_calls == [
+                {"conversation_id": "33333333-cccc-4333-8333-333333333333", "ticket_id": ticket_a},
+                {"conversation_id": "33333333-cccc-4333-8333-333333333333", "ticket_id": ticket_b},
+            ]

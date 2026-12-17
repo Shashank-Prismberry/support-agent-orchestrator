@@ -42,7 +42,12 @@ class _SupervisorRouteWire(BaseModel):
 
 def _format_routing_prompt(routing_input: RoutingInput) -> str:
     """Format sanitized RoutingInput messages inside untrusted delimiters."""
-    lines = ["--- BEGIN UNTRUSTED CONVERSATION ---"]
+    lines: list[str] = []
+    if routing_input.active_ticket_id:
+        lines.append(
+            f"Active UI ticket ID (untrusted resource reference): {routing_input.active_ticket_id}"
+        )
+    lines.append("--- BEGIN UNTRUSTED CONVERSATION ---")
     for msg in routing_input.messages:
         lines.append(f"[{msg.role}]: {msg.content}")
     lines.append("--- END UNTRUSTED CONVERSATION ---")

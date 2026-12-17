@@ -101,6 +101,7 @@ class ConversationSummaryResponse(BaseModel):
     conversation_id: str
     thread_id: str
     mode: Literal["customer", "copilot"]
+    ticket_id: str | None = None
     title: str
     message_count: int
     last_message: str

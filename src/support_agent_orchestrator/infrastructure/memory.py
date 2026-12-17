@@ -6,7 +6,7 @@ from collections.abc import Sequence
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage
-from sqlalchemy import and_, case, func, insert, or_, select, text, update
+from sqlalchemy import String, and_, case, cast, func, insert, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -129,6 +129,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
         scope: TrustedRequestScope,
         content: str,
         lease_owner: str | None = None,
+        ticket_id: UUID | None = None,
     ) -> None:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Assistant response content must be non-empty")
@@ -180,6 +181,21 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                         "Execution could not transition to completed in the trusted scope"
                     )
 
+                resolved_ticket_id = ticket_id
+                if resolved_ticket_id is None:
+                    resolved_ticket_id = await session.scalar(
+                        select(session_messages.c.ticket_id)
+                        .where(
+                            session_messages.c.execution_id == execution_id,
+                            session_messages.c.org_id == scope.org_id,
+                            session_messages.c.user_id == scope.user_id,
+                            session_messages.c.conversation_id == scope.conversation_id,
+                            session_messages.c.role == "human",
+                        )
+                        .order_by(session_messages.c.message_order.desc())
+                        .limit(1)
+                    )
+
                 try:
                     await session.execute(
                         insert(session_messages).values(
@@ -189,6 +205,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                             conversation_id=scope.conversation_id,
                             role="ai",
                             execution_id=execution_id,
+                            ticket_id=resolved_ticket_id,
                             content=content,
                         )
                     )
@@ -796,6 +813,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
         org_id: UUID,
         user_id: UUID,
         mode: PersistedConversationChannel | None = None,
+        ticket_id: UUID | None = None,
         limit: int = 20,
         offset: int = 0,
     ) -> ConversationListPage:
@@ -809,6 +827,8 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
             conditions.append(session_messages.c.conversation_id.startswith("copilot:"))
         elif mode == "customer":
             conditions.append(~session_messages.c.conversation_id.startswith("copilot:"))
+        if ticket_id is not None:
+            conditions.append(session_messages.c.ticket_id == ticket_id)
 
         total_stmt = select(func.count(func.distinct(session_messages.c.conversation_id))).where(
             and_(*conditions)
@@ -819,6 +839,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                 func.count(session_messages.c.message_id).label("message_count"),
                 func.min(session_messages.c.created_at).label("created_at"),
                 func.max(session_messages.c.created_at).label("updated_at"),
+                func.max(cast(session_messages.c.ticket_id, String)).label("ticket_id"),
             )
             .where(and_(*conditions))
             .group_by(session_messages.c.conversation_id)
@@ -842,6 +863,13 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                 )
 
             conv_ids = [row.conversation_id for row in agg_rows]
+            subquery_conditions = [
+                session_messages.c.org_id == org_id,
+                session_messages.c.user_id == user_id,
+                session_messages.c.conversation_id.in_(conv_ids),
+            ]
+            if ticket_id is not None:
+                subquery_conditions.append(session_messages.c.ticket_id == ticket_id)
             latest_ranked = (
                 select(
                     session_messages.c.conversation_id.label("conversation_id"),
@@ -854,11 +882,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                     )
                     .label("rn"),
                 )
-                .where(
-                    session_messages.c.org_id == org_id,
-                    session_messages.c.user_id == user_id,
-                    session_messages.c.conversation_id.in_(conv_ids),
-                )
+                .where(*subquery_conditions)
                 .subquery()
             )
             latest_rows = (
@@ -885,11 +909,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                     )
                     .label("rn"),
                 )
-                .where(
-                    session_messages.c.org_id == org_id,
-                    session_messages.c.user_id == user_id,
-                    session_messages.c.conversation_id.in_(conv_ids),
-                )
+                .where(*subquery_conditions)
                 .subquery()
             )
             first_rows = (
@@ -927,6 +947,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                     conversation_id=resolved_conv,
                     thread_id=raw_thread,
                     mode=resolved_mode,
+                    ticket_id=row.ticket_id,
                     title=title,
                     message_count=int(row.message_count),
                     last_message=last_content,
@@ -950,6 +971,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
         user_id: UUID,
         conversation_id: str,
         mode: PersistedConversationChannel | None = None,
+        ticket_id: UUID | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> ConversationMessagesPage | None:
@@ -963,11 +985,14 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
         except ValueError:
             return None
 
-        conditions = and_(
+        condition_list = [
             session_messages.c.org_id == org_id,
             session_messages.c.user_id == user_id,
             session_messages.c.conversation_id == scoped_conv_id,
-        )
+        ]
+        if ticket_id is not None:
+            condition_list.append(session_messages.c.ticket_id == ticket_id)
+        conditions = and_(*condition_list)
         total_stmt = select(func.count(session_messages.c.message_id)).where(conditions)
         msg_stmt = (
             select(

@@ -13,6 +13,7 @@ AcceptanceOutcome = Literal[
     "accepted",
     "duplicate",
     "conflict",
+    "ticket_scope_mismatch",
     "unsupported_fingerprint_version",
     "conversation_busy",
 ]
@@ -41,6 +42,7 @@ class InboundRequest(_AcceptanceModel):
     scope: TrustedRequestScope
     request_id: RequestId
     message: str
+    ticket_id: UUID | None = None
 
 
 class AcceptanceCandidate(_AcceptanceModel):

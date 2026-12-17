@@ -33,6 +33,7 @@ session_messages = Table(
     Column("conversation_id", String(200), nullable=False),
     Column("role", String(16), nullable=False, server_default="human"),
     Column("execution_id", Uuid(as_uuid=True), nullable=True),
+    Column("ticket_id", Uuid(as_uuid=True), nullable=True),
     Column("content", Text, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint("role IN ('human', 'ai')", name="ck_session_messages_role"),

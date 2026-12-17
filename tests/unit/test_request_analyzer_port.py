@@ -32,6 +32,7 @@ def test_request_analysis_input_exposes_only_conversation_fields() -> None:
     assert {field.name for field in fields(RequestAnalysisInput)} == {
         "current_request",
         "conversation_context",
+        "active_ticket_id",
     }
 
 

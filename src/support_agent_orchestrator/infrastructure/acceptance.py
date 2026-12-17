@@ -63,6 +63,24 @@ class PostgresAtomicRequestAcceptor:
                     if existing is not None:
                         return _resolve_existing(existing, candidate)
 
+                    bound_ticket_row = (
+                        await session.execute(
+                            select(session_messages.c.ticket_id)
+                            .where(
+                                session_messages.c.org_id == scope.org_id,
+                                session_messages.c.user_id == scope.user_id,
+                                session_messages.c.conversation_id == scope.conversation_id,
+                            )
+                            .order_by(session_messages.c.message_order.asc())
+                            .limit(1)
+                        )
+                    ).first()
+                    if (
+                        bound_ticket_row is not None
+                        and bound_ticket_row.ticket_id != request.ticket_id
+                    ):
+                        return AtomicAcceptanceRecord(outcome="ticket_scope_mismatch")
+
                     active_execution = await session.scalar(
                         select(executions.c.execution_id)
                         .where(
@@ -99,6 +117,7 @@ class PostgresAtomicRequestAcceptor:
                             conversation_id=scope.conversation_id,
                             role="human",
                             execution_id=execution_id,
+                            ticket_id=request.ticket_id,
                             content=request.message,
                         )
                     )

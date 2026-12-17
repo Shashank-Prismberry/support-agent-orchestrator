@@ -29,6 +29,10 @@ class ConversationBusyError(RuntimeError):
     """Raised when a conversation already has an active execution."""
 
 
+class ConversationTicketConflictError(RequestAcceptanceConflictError):
+    """Raised when a conversation is already bound to a different ticket scope."""
+
+
 class UnsupportedFingerprintVersionError(RuntimeError):
     """Raised when the original fingerprint cannot be safely reproduced."""
 
@@ -90,6 +94,7 @@ def _fingerprint(request: InboundRequest, version: int) -> str:
     canonical_payload = {
         "canonicalization_version": version,
         "message": request.message,
+        "ticket_id": str(request.ticket_id) if request.ticket_id is not None else None,
     }
     encoded = json.dumps(
         canonical_payload,
@@ -117,6 +122,10 @@ def _interpret_record(
         )
     if record.outcome == "conversation_busy":
         raise ConversationBusyError("The conversation already has an active execution")
+    if record.outcome == "ticket_scope_mismatch":
+        raise ConversationTicketConflictError(
+            "The conversation belongs to a different ticket scope"
+        )
     if record.outcome not in {"accepted", "duplicate"}:
         raise InvalidAcceptanceOutcomeError("Persistence returned an unknown acceptance outcome")
     if record.execution_id is None or record.message_id is None:

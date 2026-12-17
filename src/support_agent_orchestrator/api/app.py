@@ -494,6 +494,7 @@ def create_app(
         org_id: Annotated[UUID, Query(...)],
         user_id: Annotated[UUID, Query(...)],
         mode: Annotated[Literal["customer", "copilot"] | None, Query()] = None,
+        ticket_id: Annotated[UUID | None, Query()] = None,
         limit: Annotated[int, Query(ge=1, le=100)] = 20,
         offset: Annotated[int, Query(ge=0)] = 0,
         x_service_id: Annotated[str | None, Header(alias="X-Service-Id")] = None,
@@ -518,13 +519,16 @@ def create_app(
                 "Conversation history repository is not available",
             )
 
-        page = await repo.list_conversations(
-            org_id=org_id,
-            user_id=user_id,
-            mode=mode,
-            limit=limit,
-            offset=offset,
-        )
+        list_kwargs: dict[str, Any] = {
+            "org_id": org_id,
+            "user_id": user_id,
+            "mode": mode,
+            "limit": limit,
+            "offset": offset,
+        }
+        if ticket_id is not None:
+            list_kwargs["ticket_id"] = ticket_id
+        page = await repo.list_conversations(**list_kwargs)
         return ConversationListResponse(
             items=[
                 ConversationSummaryResponse(**item.model_dump())
@@ -546,6 +550,7 @@ def create_app(
         org_id: Annotated[UUID, Query(...)],
         user_id: Annotated[UUID, Query(...)],
         mode: Annotated[Literal["customer", "copilot"] | None, Query()] = None,
+        ticket_id: Annotated[UUID | None, Query()] = None,
         limit: Annotated[int, Query(ge=1, le=200)] = 100,
         offset: Annotated[int, Query(ge=0)] = 0,
         x_service_id: Annotated[str | None, Header(alias="X-Service-Id")] = None,
@@ -570,14 +575,17 @@ def create_app(
                 "Conversation history repository is not available",
             )
 
-        page = await repo.list_conversation_messages(
-            org_id=org_id,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            mode=mode,
-            limit=limit,
-            offset=offset,
-        )
+        msg_kwargs: dict[str, Any] = {
+            "org_id": org_id,
+            "user_id": user_id,
+            "conversation_id": conversation_id,
+            "mode": mode,
+            "limit": limit,
+            "offset": offset,
+        }
+        if ticket_id is not None:
+            msg_kwargs["ticket_id"] = ticket_id
+        page = await repo.list_conversation_messages(**msg_kwargs)
         if page is None:
             return _error_response(404, "NOT_FOUND", "Conversation not found")
 

@@ -24,12 +24,20 @@ class RequestAnalysisInput:
 
     current_request: str
     conversation_context: tuple[RoutingMessage, ...] = ()
+    active_ticket_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.current_request, str) or not self.current_request.strip():
             raise ValueError("Current request must be non-empty text")
         if len(self.current_request) > MAX_CURRENT_REQUEST_CHARACTERS:
             raise ValueError("Current request exceeds the size limit")
+        if self.active_ticket_id is not None:
+            if not isinstance(self.active_ticket_id, str) or not self.active_ticket_id.strip():
+                raise ValueError("Active ticket ID must be non-empty text when provided")
+            normalized_ticket_id = self.active_ticket_id.strip()
+            if len(normalized_ticket_id) > 64:
+                raise ValueError("Active ticket ID exceeds the size limit")
+            object.__setattr__(self, "active_ticket_id", normalized_ticket_id)
 
         if isinstance(self.conversation_context, list):
             object.__setattr__(self, "conversation_context", tuple(self.conversation_context))

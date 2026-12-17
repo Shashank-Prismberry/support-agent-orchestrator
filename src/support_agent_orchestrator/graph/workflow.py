@@ -326,7 +326,20 @@ def _request_analyzer_node(
 
         current_request = state["messages"][current_index]
         context = state["messages"][:current_index]
-        analyzed_request = await service.analyze_with_input(current_request.content, context)
+        raw_ticket_id = state.get("ticket_id")
+        active_ticket_id = (
+            raw_ticket_id.strip()
+            if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
+            else None
+        )
+        if active_ticket_id is not None:
+            analyzed_request = await service.analyze_with_input(
+                current_request.content,
+                context,
+                active_ticket_id=active_ticket_id,
+            )
+        else:
+            analyzed_request = await service.analyze_with_input(current_request.content, context)
         return {"analyzed_request": analyzed_request}
 
     return analyze
@@ -409,17 +422,22 @@ def _dag_executor_node(
             )
 
         user_context = state.get("user_context")
+        raw_ticket_id = state.get("ticket_id")
+        active_ticket_id = (
+            raw_ticket_id.strip()
+            if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
+            else None
+        )
+        extra_kwargs: dict[str, Any] = {}
         if not pause_on_approval and type(scheduler) is DagScheduler:
-            dag_execution_state = await scheduler.execute_dag(
-                planning_result.plan,
-                user_context=user_context,
-                pause_on_approval=False,
-            )
-        else:
-            dag_execution_state = await scheduler.execute_dag(
-                planning_result.plan,
-                user_context=user_context,
-            )
+            extra_kwargs["pause_on_approval"] = False
+        if active_ticket_id is not None or type(scheduler) is DagScheduler:
+            extra_kwargs["active_ticket_id"] = active_ticket_id
+        dag_execution_state = await scheduler.execute_dag(
+            planning_result.plan,
+            user_context=user_context,
+            **extra_kwargs,
+        )
         return {"dag_execution_state": dag_execution_state}
 
     return execute
@@ -509,6 +527,15 @@ def _dag_hitl_gate_node(
             }
         )
 
+        raw_ticket_id = state.get("ticket_id")
+        active_ticket_id = (
+            raw_ticket_id.strip()
+            if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
+            else None
+        )
+        resume_kwargs: dict[str, Any] = {"user_context": user_ctx}
+        if active_ticket_id is not None or type(scheduler) is DagScheduler:
+            resume_kwargs["active_ticket_id"] = active_ticket_id
         if (
             not isinstance(decision_payload, Mapping)
             or decision_payload.get("decision") != "approved"
@@ -516,7 +543,7 @@ def _dag_hitl_gate_node(
             updated_state = await scheduler.resume_pending_approval(
                 dag_state,
                 decision="rejected",
-                user_context=user_ctx,
+                **resume_kwargs,
             )
             return {
                 "dag_execution_state": updated_state,
@@ -535,7 +562,7 @@ def _dag_hitl_gate_node(
         updated_state = await scheduler.resume_pending_approval(
             dag_state,
             decision="approved",
-            user_context=user_ctx,
+            **resume_kwargs,
         )
         return {
             "dag_execution_state": updated_state,
@@ -618,7 +645,7 @@ def _node_callable(node: object) -> object:
 
 
 def _async_supervisor(supervisor: Supervisor) -> Callable[..., object]:
-    async def invoke(state: AgentState) -> dict[str, object]:
+    async def invoke(state: _WorkflowState) -> dict[str, object]:
         return await supervisor.aroute(state)
 
     return invoke

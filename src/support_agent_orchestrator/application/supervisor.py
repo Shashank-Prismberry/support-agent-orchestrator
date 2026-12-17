@@ -29,7 +29,16 @@ class Supervisor:
 
     async def aroute(self, state: AgentState) -> dict[str, ActiveAgent]:
         self._require_trusted_context(state)
-        routing_input = _create_routing_input(sanitize_messages(state["messages"]))
+        raw_ticket_id = state.get("ticket_id")
+        active_ticket_id = (
+            raw_ticket_id.strip()
+            if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
+            else None
+        )
+        routing_input = _create_routing_input(
+            sanitize_messages(state["messages"]),
+            active_ticket_id=active_ticket_id,
+        )
 
         destination: object | None = None
         provider_failed = False
@@ -59,9 +68,14 @@ class Supervisor:
         return _DEFAULT_DESTINATION
 
 
-def _create_routing_input(messages: list[AnyMessage]) -> RoutingInput:
+def _create_routing_input(
+    messages: list[AnyMessage],
+    *,
+    active_ticket_id: str | None = None,
+) -> RoutingInput:
     return RoutingInput(
         messages=tuple(
             RoutingMessage(role=message.type, content=message.content) for message in messages
-        )
+        ),
+        active_ticket_id=active_ticket_id,
     )

@@ -44,24 +44,40 @@ class RequestAnalysisService:
         self,
         current_request: str,
         conversation_context: Sequence[AnyMessage] = (),
+        *,
+        active_ticket_id: str | None = None,
     ) -> RequestAnalysis:
         """Analyze sanitized request text without supplying trusted context."""
 
-        return (await self.analyze_with_input(current_request, conversation_context)).analysis
+        return (
+            await self.analyze_with_input(
+                current_request,
+                conversation_context,
+                active_ticket_id=active_ticket_id,
+            )
+        ).analysis
 
     async def analyze_with_input(
         self,
         current_request: str,
         conversation_context: Sequence[AnyMessage] = (),
+        *,
+        active_ticket_id: str | None = None,
     ) -> AnalyzedRequest:
         """Return validated analysis and the exact prepared input sent to the analyzer."""
 
         context_messages = _recent_messages(conversation_context)
         sanitized = sanitize_messages([HumanMessage(content=current_request), *context_messages])
         current = sanitized[0]
+        normalized_ticket_id = (
+            active_ticket_id.strip()
+            if isinstance(active_ticket_id, str) and active_ticket_id.strip()
+            else None
+        )
         analyzer_input = RequestAnalysisInput(
             current_request=current.content,
             conversation_context=_bounded_context(sanitized[1:]),
+            active_ticket_id=normalized_ticket_id,
         )
 
         provider_failed = False

@@ -32,6 +32,7 @@ class ConversationSummary(BaseModel):
     conversation_id: str = Field(min_length=1, max_length=200)
     thread_id: str = Field(min_length=1, max_length=200)
     mode: PersistedConversationChannel
+    ticket_id: str | None = None
     title: str = Field(min_length=1, max_length=120)
     message_count: int = Field(ge=1)
     last_message: str = Field(min_length=1)

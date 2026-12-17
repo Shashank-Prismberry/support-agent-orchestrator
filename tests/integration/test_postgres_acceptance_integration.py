@@ -81,7 +81,13 @@ async def postgres_acceptor() -> AsyncIterator[
             revision = await connection.scalar(
                 text("SELECT version_num FROM orchestrator.alembic_version")
             )
-            if revision not in {"20261126_01", "20261203_02", "20261207_03", "20261207_04"}:
+            if revision not in {
+                "20261126_01",
+                "20261203_02",
+                "20261207_03",
+                "20261207_04",
+                "20261217_05",
+            }:
                 pytest.fail("The Agent acceptance migration revision is not recorded")
 
         factory = async_sessionmaker(engine, expire_on_commit=False)
@@ -226,7 +232,7 @@ async def test_postgres_initial_migration_revision_is_recorded(postgres_acceptor
             text("SELECT version_num FROM orchestrator.alembic_version")
         )
 
-    assert revision in {"20261126_01", "20261203_02", "20261207_03", "20261207_04"}
+    assert revision in {"20261126_01", "20261203_02", "20261207_03", "20261207_04", "20261217_05"}
 
 
 @pytest.mark.asyncio

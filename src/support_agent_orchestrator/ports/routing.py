@@ -17,6 +17,7 @@ class RoutingInput:
     """Canonical provider input that excludes raw LangChain message objects."""
 
     messages: tuple[RoutingMessage, ...]
+    active_ticket_id: str | None = None
 
 
 class SupervisorRouter(Protocol):

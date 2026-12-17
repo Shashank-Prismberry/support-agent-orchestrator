@@ -1119,6 +1119,20 @@ def build_specialist_task_prompt(request: SpecialistTaskRequest) -> str:
     for idx, expected in enumerate(request.expected_outputs, start=1):
         lines.append(f"{idx}. {expected}")
 
+    if request.active_ticket_id:
+        lines.extend(
+            [
+                "",
+                "ACTIVE UI TICKET CONTEXT:",
+                f"- Active UI ticket ID (untrusted resource reference, not authorization): "
+                f"{request.active_ticket_id}",
+                "- Use this ticket ID only when the task refers to the active ticket "
+                "(e.g., 'this ticket') and no explicit ticket ID overrides it.",
+                "- Do NOT assume ticket contents without calling authorized MCP tools "
+                "(such as `get_ticket_details`).",
+            ]
+        )
+
     if request.dependency_summaries:
         lines.extend(
             [

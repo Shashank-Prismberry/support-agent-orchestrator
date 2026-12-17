@@ -72,6 +72,7 @@ class SpecialistTaskRequest(BaseModel):
         default=(), max_length=MAX_DEPENDENCY_SUMMARIES
     )
     user_context: TrustedUserContext | None = None
+    active_ticket_id: str | None = None
 
     model_config = ConfigDict(
         extra="forbid",

@@ -182,6 +182,7 @@ async def test_service_has_no_identity_or_execution_context_surface() -> None:
     assert {field.name for field in fields(RequestAnalysisInput)} == {
         "current_request",
         "conversation_context",
+        "active_ticket_id",
     }
     assert {field for field in PlanningResult.model_fields} == {
         "disposition",

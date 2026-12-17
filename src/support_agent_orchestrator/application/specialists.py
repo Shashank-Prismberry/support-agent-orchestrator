@@ -179,6 +179,27 @@ class SpecialistNode:
         raw_channel = state.get("conversation_channel", "customer")
         channel: ConversationChannel = "copilot" if raw_channel == "copilot" else "customer"
         system_instruction = build_specialist_instruction(self.agent_name, context, channel=channel)
+        raw_ticket_id = state.get("ticket_id")
+        active_ticket_id = (
+            raw_ticket_id.strip()
+            if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
+            else None
+        )
+        if active_ticket_id is not None:
+            system_instruction = (
+                f"{system_instruction}\n\n"
+                f"ACTIVE UI TICKET CONTEXT:\n"
+                f"- Active UI ticket ID (untrusted resource reference, not authorization): "
+                f"{active_ticket_id}\n"
+                "- When the user refers to 'this ticket', 'this customer ticket', or "
+                "'summarize this ticket' without naming another ticket ID, use this active "
+                "ticket ID and call the appropriate authorized MCP tool (such as "
+                "`get_ticket_details`) instead of asking for the ticket ID.\n"
+                "- Do NOT assume ticket contents are known without calling MCP tools.\n"
+                "- Explicit ticket IDs in the user's message take precedence over the active "
+                "ticket ID.\n"
+                "- Do NOT force this active ticket ID into unrelated general questions."
+            )
         if self.agent_name == "knowledge" and self._knowledge_service is None:
             system_instruction = (
                 f"{system_instruction}\n\n"

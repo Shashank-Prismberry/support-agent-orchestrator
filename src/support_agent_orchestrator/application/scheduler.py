@@ -370,6 +370,7 @@ class DagScheduler:
         user_context: TrustedUserContext | None = None,
         *,
         pause_on_approval: bool = True,
+        active_ticket_id: str | None = None,
     ) -> DagExecutionState:
         """Execute a validated DAG plan to completion or HITL pause."""
         if not isinstance(plan, ValidatedPlan):
@@ -383,6 +384,7 @@ class DagScheduler:
             state,
             user_context=user_context,
             pause_on_approval=pause_on_approval,
+            active_ticket_id=active_ticket_id,
         )
 
     async def continue_dag(
@@ -391,6 +393,7 @@ class DagScheduler:
         user_context: TrustedUserContext | None = None,
         *,
         pause_on_approval: bool = True,
+        active_ticket_id: str | None = None,
     ) -> DagExecutionState:
         """Continue executing a non-terminal DagExecutionState without rerunning completed tasks."""
         if not isinstance(state, DagExecutionState):
@@ -404,6 +407,7 @@ class DagScheduler:
             state,
             user_context=user_context,
             pause_on_approval=pause_on_approval,
+            active_ticket_id=active_ticket_id,
         )
 
     async def resume_pending_approval(
@@ -414,6 +418,7 @@ class DagScheduler:
         user_context: TrustedUserContext | None = None,
         failure_code: str = "APPROVAL_REJECTED",
         failure_summary: str | None = None,
+        active_ticket_id: str | None = None,
     ) -> DagExecutionState:
         """Resolve a paused pending-approval task and continue remaining DAG tasks."""
         if not isinstance(state, DagExecutionState):
@@ -446,7 +451,12 @@ class DagScheduler:
             )
         else:
             state = transition_task(state, pending.task_id, "running")
-            task_request = self._build_task_request(planned_task, state, user_context)
+            task_request = self._build_task_request(
+                planned_task,
+                state,
+                user_context,
+                active_ticket_id=active_ticket_id,
+            )
             exec_approved = getattr(self._executor, "execute_approved_operation", None)
             exec_tool = getattr(self._executor, "execute_tool_decision", None)
             try:
@@ -506,7 +516,11 @@ class DagScheduler:
 
         state = resolve_task_dependencies(state)
         if not state.is_terminal and state.pending_approval is None:
-            state = await self.continue_dag(state, user_context=user_context)
+            state = await self.continue_dag(
+                state,
+                user_context=user_context,
+                active_ticket_id=active_ticket_id,
+            )
         return state
 
     async def _run_execution_loop(
@@ -515,6 +529,7 @@ class DagScheduler:
         *,
         user_context: TrustedUserContext | None,
         pause_on_approval: bool,
+        active_ticket_id: str | None = None,
     ) -> DagExecutionState:
         """Run ready tasks until terminal state, HITL pause, or deadline expiration."""
         running_tasks: dict[TaskId, asyncio.Task[TaskResult]] = {}
@@ -543,6 +558,7 @@ class DagScheduler:
                                 planned_task=planned_task,
                                 state=state,
                                 user_context=user_context,
+                                active_ticket_id=active_ticket_id,
                             )
                             worker_task = asyncio.create_task(
                                 worker_coro,
@@ -695,6 +711,7 @@ class DagScheduler:
         planned_task: PlannedTask,
         state: DagExecutionState,
         user_context: TrustedUserContext | None,
+        active_ticket_id: str | None = None,
     ) -> SpecialistTaskRequest:
         """Build dependency summaries and structured outputs for a planned task."""
         dep_summaries: list[str] = []
@@ -759,6 +776,11 @@ class DagScheduler:
             dependency_summaries=tuple(dep_summaries),
             dependency_structured_outputs=tuple(dep_structured),
             user_context=user_context,
+            active_ticket_id=(
+                active_ticket_id.strip()
+                if isinstance(active_ticket_id, str) and active_ticket_id.strip()
+                else None
+            ),
         )
 
     @staticmethod
@@ -801,9 +823,15 @@ class DagScheduler:
         planned_task: PlannedTask,
         state: DagExecutionState,
         user_context: TrustedUserContext | None,
+        active_ticket_id: str | None = None,
     ) -> TaskResult:
         """Execute one planned task within a bounded worker."""
-        task_request = self._build_task_request(planned_task, state, user_context)
+        task_request = self._build_task_request(
+            planned_task,
+            state,
+            user_context,
+            active_ticket_id=active_ticket_id,
+        )
 
         try:
             raw_result = await asyncio.wait_for(

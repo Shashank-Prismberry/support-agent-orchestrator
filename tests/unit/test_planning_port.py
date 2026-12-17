@@ -113,6 +113,7 @@ def test_planning_input_is_immutable_and_contains_no_trusted_fields() -> None:
     assert {field.name for field in fields(RequestAnalysisInput)} == {
         "current_request",
         "conversation_context",
+        "active_ticket_id",
     }
 
 

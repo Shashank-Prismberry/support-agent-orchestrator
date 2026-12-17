@@ -166,10 +166,20 @@ class SessionOrchestrationService:
             user_id=user_context.id,
             conversation_id=scoped_conversation_id,
         )
+        parsed_ticket_id = (
+            ticket_id
+            if isinstance(ticket_id, UUID)
+            else (
+                UUID(ticket_id.strip())
+                if isinstance(ticket_id, str) and ticket_id.strip()
+                else None
+            )
+        )
         inbound = InboundRequest(
             scope=scope,
             request_id=request_id,
             message=message_text,
+            ticket_id=parsed_ticket_id,
         )
         try:
             acceptance = await self._acceptance.accept(inbound)
@@ -271,6 +281,8 @@ class SessionOrchestrationService:
             }
             if lease_owner is not None:
                 complete_kwargs["lease_owner"] = lease_owner
+            if parsed_ticket_id is not None:
+                complete_kwargs["ticket_id"] = parsed_ticket_id
             await self._memory.complete_turn(**complete_kwargs)  # type: ignore[arg-type]
             return SessionTurnResult(
                 outcome="executed",
