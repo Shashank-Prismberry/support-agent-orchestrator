@@ -126,7 +126,7 @@ class SpecialistNode:
                     kb_result = await self._knowledge_service.retrieve(
                         current_query,
                         user_context=context,
-                        limit=5,
+                        limit=10,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -163,7 +163,7 @@ class SpecialistNode:
                         identifier=str(p.document_id),
                         summary=f"{p.title}: {p.content}"[:500],
                     )
-                    for p in kb_result.results[:5]
+                    for p in kb_result.results[:10]
                 )
                 kb_context = format_knowledge_retrieval_context(kb_result)
                 messages = (

@@ -1271,7 +1271,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 kb_result = await self._knowledge_service.retrieve(
                     request.objective,
                     user_context=trusted_ctx,
-                    limit=5,
+                    limit=10,
                 )
             except asyncio.CancelledError:
                 raise
@@ -1303,7 +1303,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                     identifier=str(p.document_id),
                     summary=f"{p.title}: {p.content}"[:500],
                 )
-                for p in kb_result.results[:5]
+                for p in kb_result.results[:10]
             )
             prompt_content = f"{prompt_content}\n\n{format_knowledge_retrieval_context(kb_result)}"
         elif request.specialist == "knowledge" and self._knowledge_service is None:
