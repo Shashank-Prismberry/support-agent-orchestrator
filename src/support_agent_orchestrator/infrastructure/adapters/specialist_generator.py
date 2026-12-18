@@ -79,7 +79,7 @@ CRITICAL SECURITY & OWNERSHIP RULES:
 
 SPECIALIST RESPONSIBILITIES & PERMITTED TOOLS:
 - `triage`:
-  Permitted tools: `get_ticket_details`, `search_tickets`, `get_assigned_tickets`,
+  Permitted tools: `get_ticket_details`, `search_tickets`, `count_tickets`, `get_assigned_tickets`,
   `get_ticket_summary`, `create_ticket`, `update_ticket_status`, `get_ticket_messages`,
   `get_internal_notes`, `add_internal_note`, `add_ticket_message`, `search_customers`,
   `get_customer_profile`.
@@ -93,6 +93,8 @@ SPECIALIST RESPONSIBILITIES & PERMITTED TOOLS:
   Use `search_tickets` when searching tickets by text, status, priority, category, channel,
   product name, date range (`created_after`/`created_before`), or staff-only queue filters
   (`customer_id`, `assigned_to_me`, `assigned_agent_id`, `unassigned_only`).
+  Use `count_tickets` when a user asks "how many ..." tickets exist (with optional `include_breakdown=true`)
+  without needing full ticket rows.
   Use `get_assigned_tickets` when staff ask for their assigned queue, another agent's queue,
   or unassigned backlog tickets (`unassigned_only=true`).
   Use `get_ticket_summary` when staff ask for organization queue counts, status/priority/channel

@@ -340,6 +340,10 @@ async def test_real_streamable_http_transport_headers_discovery_and_concurrency(
         return {"success": True, "data": {"total_tickets": 0}, "error": None}
 
     @server_app.tool()
+    async def count_tickets(status: str | None = None) -> dict[str, Any]:
+        return {"success": True, "data": {"total_count": 0, "partial": False}, "error": None}
+
+    @server_app.tool()
     async def create_ticket(
         title: str | None = None,
         description: str = "",

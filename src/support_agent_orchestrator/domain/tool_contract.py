@@ -30,6 +30,7 @@ class CanonicalToolDefinition:
 CANONICAL_TOOL_NAMES: Final[tuple[str, ...]] = (
     "get_ticket_details",
     "search_tickets",
+    "count_tickets",
     "get_assigned_tickets",
     "get_ticket_summary",
     "create_ticket",
@@ -59,6 +60,40 @@ _IDEMPOTENCY_KEY_PROPERTY: Final[dict[str, Any]] = {
     "default": None,
     "description": "Optional idempotency key for safe retries.",
 }
+
+_CURSOR_PROPERTY: Final[dict[str, Any]] = {
+    "anyOf": [{"type": "string"}, {"type": "null"}],
+    "default": None,
+    "description": "Opaque keyset pagination cursor returned by a previous page.",
+}
+
+_INCLUDE_TOTAL_PROPERTY: Final[dict[str, Any]] = {
+    "anyOf": [{"type": "boolean"}, {"type": "null"}],
+    "default": True,
+    "description": "Include bounded total_count metadata.",
+}
+
+
+def _page_size_property(*, default: int = 10, maximum: int = 50) -> dict[str, Any]:
+    return {
+        "anyOf": [
+            {"type": "integer", "minimum": 1, "maximum": maximum},
+            {"type": "null"},
+        ],
+        "default": default,
+        "description": f"Items per page (default: {default}, max: {maximum}).",
+    }
+
+
+def _sort_order_property(*, enum: list[str], default: str) -> dict[str, Any]:
+    return {
+        "anyOf": [
+            {"type": "string", "enum": enum},
+            {"type": "null"},
+        ],
+        "default": default,
+        "description": f"Deterministic sort order ({', '.join(enum)}).",
+    }
 
 
 def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
@@ -122,19 +157,31 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "default": None,
                         "description": "Optional category filter.",
                     },
+                    "sort_order": _sort_order_property(
+                        enum=[
+                            "created_at_desc",
+                            "created_at_asc",
+                            "updated_at_desc",
+                            "updated_at_asc",
+                        ],
+                        default="created_at_desc",
+                    ),
+                    "cursor": dict(_CURSOR_PROPERTY),
+                    "page_size": _page_size_property(default=10, maximum=50),
                     "limit": {
                         "anyOf": [
                             {"type": "integer", "minimum": 1, "maximum": 50},
                             {"type": "null"},
                         ],
                         "default": 10,
-                        "description": "Max results to return (default: 10).",
+                        "description": "Alias for page_size (default: 10, max: 50).",
                     },
                     "offset": {
                         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
-                        "description": "Pagination offset.",
+                        "description": "Deprecated pagination offset (prefer keyset cursor).",
                     },
+                    "include_total": dict(_INCLUDE_TOTAL_PROPERTY),
                     "customer_id": {
                         "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
                         "default": None,
@@ -192,6 +239,108 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                 "additionalProperties": False,
             },
         ),
+        "count_tickets": CanonicalToolDefinition(
+            name="count_tickets",
+            description=(
+                "Execute an authorized ticket COUNT(*) query (with optional grouped "
+                "breakdowns) matching caller scope without transferring row lists."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Search term matched against title and description.",
+                    },
+                    "status": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["open", "in_progress", "resolved", "closed"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional ticket status filter.",
+                    },
+                    "priority": {
+                        "anyOf": [
+                            {"type": "string", "enum": ["low", "medium", "high", "urgent"]},
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional priority filter.",
+                    },
+                    "category": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional category filter.",
+                    },
+                    "customer_id": {
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional customer UUID filter (staff with ticket.read:org only)."
+                        ),
+                    },
+                    "assigned_to_me": {
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+                        "default": False,
+                        "description": "If true, scope count to caller's assigned tickets (staff only).",
+                    },
+                    "assigned_agent_id": {
+                        "anyOf": [{"type": "string", "format": "uuid"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional assigned staff user UUID filter (staff only).",
+                    },
+                    "unassigned_only": {
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+                        "default": False,
+                        "description": "If true, count only unassigned tickets (staff only).",
+                    },
+                    "channel": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["web", "chat", "email", "phone"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional intake channel filter.",
+                    },
+                    "product_name": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                        "description": "Optional product name substring filter (case-insensitive).",
+                    },
+                    "created_after": {
+                        "anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional ISO-8601 lower bound on ticket creation timestamp."
+                        ),
+                    },
+                    "created_before": {
+                        "anyOf": [{"type": "string", "format": "date-time"}, {"type": "null"}],
+                        "default": None,
+                        "description": (
+                            "Optional ISO-8601 upper bound on ticket creation timestamp."
+                        ),
+                    },
+                    "include_breakdown": {
+                        "anyOf": [{"type": "boolean"}, {"type": "null"}],
+                        "default": False,
+                        "description": (
+                            "Include grouped status, priority, category, and channel counts."
+                        ),
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        ),
         "get_assigned_tickets": CanonicalToolDefinition(
             name="get_assigned_tickets",
             description=(
@@ -240,19 +389,31 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "default": None,
                         "description": "Optional category filter.",
                     },
+                    "sort_order": _sort_order_property(
+                        enum=[
+                            "created_at_desc",
+                            "created_at_asc",
+                            "updated_at_desc",
+                            "updated_at_asc",
+                        ],
+                        default="created_at_desc",
+                    ),
+                    "cursor": dict(_CURSOR_PROPERTY),
+                    "page_size": _page_size_property(default=10, maximum=50),
                     "limit": {
                         "anyOf": [
                             {"type": "integer", "minimum": 1, "maximum": 50},
                             {"type": "null"},
                         ],
                         "default": 10,
-                        "description": "Max results to return (default: 10).",
+                        "description": "Alias for page_size (default: 10, max: 50).",
                     },
                     "offset": {
                         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
-                        "description": "Pagination offset.",
+                        "description": "Deprecated pagination offset (prefer keyset cursor).",
                     },
+                    "include_total": dict(_INCLUDE_TOTAL_PROPERTY),
                 },
                 "required": [],
                 "additionalProperties": False,
@@ -274,6 +435,17 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         ],
                         "default": None,
                         "description": "Optional rolling lookback window in days (1-365).",
+                    },
+                    "status": {
+                        "anyOf": [
+                            {
+                                "type": "string",
+                                "enum": ["open", "in_progress", "resolved", "closed"],
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                        "description": "Optional ticket status filter.",
                     },
                     "category": {
                         "anyOf": [
@@ -432,19 +604,26 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "anyOf": [{"type": "string"}, {"type": "integer"}],
                         "description": "Target ticket UUID.",
                     },
+                    "sort_order": _sort_order_property(
+                        enum=["created_at_asc", "created_at_desc"],
+                        default="created_at_asc",
+                    ),
+                    "cursor": dict(_CURSOR_PROPERTY),
+                    "page_size": _page_size_property(default=50, maximum=100),
                     "limit": {
                         "anyOf": [
                             {"type": "integer", "minimum": 1, "maximum": 100},
                             {"type": "null"},
                         ],
                         "default": 50,
-                        "description": "Max public messages to return (default: 50).",
+                        "description": "Alias for page_size (default: 50, max: 100).",
                     },
                     "offset": {
                         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
-                        "description": "Pagination offset.",
+                        "description": "Deprecated pagination offset (prefer keyset cursor).",
                     },
+                    "include_total": dict(_INCLUDE_TOTAL_PROPERTY),
                 },
                 "required": ["ticket_id"],
                 "additionalProperties": False,
@@ -460,19 +639,26 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "anyOf": [{"type": "string"}, {"type": "integer"}],
                         "description": "Target ticket UUID.",
                     },
+                    "sort_order": _sort_order_property(
+                        enum=["created_at_asc", "created_at_desc"],
+                        default="created_at_asc",
+                    ),
+                    "cursor": dict(_CURSOR_PROPERTY),
+                    "page_size": _page_size_property(default=50, maximum=100),
                     "limit": {
                         "anyOf": [
                             {"type": "integer", "minimum": 1, "maximum": 100},
                             {"type": "null"},
                         ],
                         "default": 50,
-                        "description": "Max notes to return (default: 50).",
+                        "description": "Alias for page_size (default: 50, max: 100).",
                     },
                     "offset": {
                         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
-                        "description": "Pagination offset.",
+                        "description": "Deprecated pagination offset (prefer keyset cursor).",
                     },
+                    "include_total": dict(_INCLUDE_TOTAL_PROPERTY),
                 },
                 "required": ["ticket_id"],
                 "additionalProperties": False,
@@ -567,19 +753,31 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                         "default": None,
                         "description": "Optional product name substring filter.",
                     },
+                    "sort_order": _sort_order_property(
+                        enum=[
+                            "created_at_desc",
+                            "created_at_asc",
+                            "amount_desc",
+                            "amount_asc",
+                        ],
+                        default="created_at_desc",
+                    ),
+                    "cursor": dict(_CURSOR_PROPERTY),
+                    "page_size": _page_size_property(default=10, maximum=50),
                     "limit": {
                         "anyOf": [
                             {"type": "integer", "minimum": 1, "maximum": 50},
                             {"type": "null"},
                         ],
                         "default": 10,
-                        "description": "Max invoices to return (default: 10).",
+                        "description": "Alias for page_size (default: 10, max: 50).",
                     },
                     "offset": {
                         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
-                        "description": "Pagination offset.",
+                        "description": "Deprecated pagination offset (prefer keyset cursor).",
                     },
+                    "include_total": dict(_INCLUDE_TOTAL_PROPERTY),
                 },
                 "required": [],
                 "additionalProperties": False,
@@ -649,19 +847,26 @@ def _build_canonical_schemas() -> dict[str, CanonicalToolDefinition]:
                             "Search string matched against customer full name, email, or phone."
                         ),
                     },
+                    "sort_order": _sort_order_property(
+                        enum=["created_at_desc", "created_at_asc", "name_asc"],
+                        default="created_at_desc",
+                    ),
+                    "cursor": dict(_CURSOR_PROPERTY),
+                    "page_size": _page_size_property(default=10, maximum=50),
                     "limit": {
                         "anyOf": [
                             {"type": "integer", "minimum": 1, "maximum": 50},
                             {"type": "null"},
                         ],
                         "default": 10,
-                        "description": "Maximum customer profiles to return (default: 10).",
+                        "description": "Alias for page_size (default: 10, max: 50).",
                     },
                     "offset": {
                         "anyOf": [{"type": "integer", "minimum": 0}, {"type": "null"}],
                         "default": 0,
-                        "description": "Pagination offset.",
+                        "description": "Deprecated pagination offset (prefer keyset cursor).",
                     },
+                    "include_total": dict(_INCLUDE_TOTAL_PROPERTY),
                 },
                 "required": [],
                 "additionalProperties": False,

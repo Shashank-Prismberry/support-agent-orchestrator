@@ -223,6 +223,13 @@ async def test_invoke_all_eight_canonical_tools_with_meta_forwarding():
         )
         assert res15.success is True
 
+        res16 = await client.call_tool(
+            "count_tickets",
+            {"status": "open"},
+            user_context=user_context,
+        )
+        assert res16.success is True
+
     assert len(fake.recorded_calls) == len(CANONICAL_TOOL_NAMES)
     for call in fake.recorded_calls:
         assert call["meta"]["context"] == user_context.to_mcp_context_payload()

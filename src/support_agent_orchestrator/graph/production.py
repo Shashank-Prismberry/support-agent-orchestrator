@@ -19,6 +19,7 @@ from support_agent_orchestrator.application.escalation import EscalationHandoffS
 from support_agent_orchestrator.application.hitl_decisions import HitlDecisionCoordinator
 from support_agent_orchestrator.application.ingress import AuthenticatedRequestService
 from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
+from support_agent_orchestrator.application.pagination_router import ConversationalPaginationRouter
 from support_agent_orchestrator.application.planning import PlanningService
 from support_agent_orchestrator.application.scheduler import DagScheduler
 from support_agent_orchestrator.application.session_orchestration import SessionOrchestrationService
@@ -72,6 +73,7 @@ from support_agent_orchestrator.infrastructure.database import (
     create_session_factory,
 )
 from support_agent_orchestrator.infrastructure.memory import PostgresSessionMemoryRepository
+from support_agent_orchestrator.infrastructure.pagination_state import PostgresPaginationStateRepository
 from support_agent_orchestrator.ports.approval import RefundApprovalClient
 from support_agent_orchestrator.ports.identity import IdentityResolver
 
@@ -214,7 +216,7 @@ async def production_orchestration_lifespan(
     async with client as connected_client:
         await connected_client.discover_tools()
         if checkpointer is not None or not enable_checkpointing:
-            yield build_production_orchestration_graph(
+            built_graph = build_production_orchestration_graph(
                 settings=settings,
                 model_factory=model_factory,
                 chat_model=chat_model,
@@ -223,12 +225,14 @@ async def production_orchestration_lifespan(
                 knowledge_service=knowledge_service,
                 specialist_max_tool_steps=specialist_max_tool_steps,
             )
+            setattr(built_graph, "_mcp_client", connected_client)
+            yield built_graph
         else:
             async with postgres_checkpointer_lifespan(
                 settings=settings,
                 setup=setup_checkpointer,
             ) as pg_checkpointer:
-                yield build_production_orchestration_graph(
+                built_graph = build_production_orchestration_graph(
                     settings=settings,
                     model_factory=model_factory,
                     chat_model=chat_model,
@@ -237,6 +241,8 @@ async def production_orchestration_lifespan(
                     knowledge_service=knowledge_service,
                     specialist_max_tool_steps=specialist_max_tool_steps,
                 )
+                setattr(built_graph, "_mcp_client", connected_client)
+                yield built_graph
 
 
 def build_production_request_service(
@@ -278,12 +284,22 @@ def build_production_request_service(
         memory_repository=memory_repository,
         account_memory_service=resolved_account_memory_service,
     )
+    resolved_mcp = mcp_client or getattr(resolved_graph, "_mcp_client", None)
+    pagination_router = (
+        ConversationalPaginationRouter(
+            mcp_client=resolved_mcp,
+            state_repo=PostgresPaginationStateRepository(resolved_session_factory),
+        )
+        if resolved_mcp is not None
+        else None
+    )
     session_orchestrator = SessionOrchestrationService(
         acceptance_service=acceptance_service,
         memory_repository=memory_repository,
         context_assembler=context_assembler,
         graph=resolved_graph,
         approval_client=approval_client,
+        pagination_router=pagination_router,
     )
     return AuthenticatedRequestService(
         identity_resolver=identity_resolver,
@@ -369,6 +385,10 @@ async def production_worker_lifespan(
                     context_assembler=context_assembler,
                     graph=graph,
                     approval_client=resolved_approval_client,
+                    pagination_router=ConversationalPaginationRouter(
+                        mcp_client=connected_mcp,
+                        state_repo=PostgresPaginationStateRepository(resolved_session_factory),
+                    ),
                 )
                 escalation_service = EscalationHandoffService(connected_mcp)
                 chat_consumer_id = build_process_consumer_id(

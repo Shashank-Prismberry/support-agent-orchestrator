@@ -8,6 +8,7 @@ from sqlalchemy import (
     DateTime,
     ForeignKeyConstraint,
     Identity,
+    Integer,
     MetaData,
     PrimaryKeyConstraint,
     SmallInteger,
@@ -18,6 +19,7 @@ from sqlalchemy import (
     Uuid,
     func,
 )
+from sqlalchemy.dialects.postgresql import JSONB
 
 from support_agent_orchestrator.infrastructure.database import AGENT_METADATA, AGENT_SCHEMA
 
@@ -35,6 +37,7 @@ session_messages = Table(
     Column("execution_id", Uuid(as_uuid=True), nullable=True),
     Column("ticket_id", Uuid(as_uuid=True), nullable=True),
     Column("content", Text, nullable=False),
+    Column("metadata_json", JSONB, nullable=True),
     Column("created_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
     CheckConstraint("role IN ('human', 'ai')", name="ck_session_messages_role"),
     ForeignKeyConstraint(
@@ -136,6 +139,38 @@ idempotency_records = Table(
         "conversation_id",
         "request_id",
         name="pk_idempotency_records",
+    ),
+    schema=AGENT_SCHEMA,
+)
+
+conversation_pagination_states = Table(
+    "conversation_pagination_states",
+    metadata,
+    Column("org_id", Uuid(as_uuid=True), nullable=False),
+    Column("user_id", Uuid(as_uuid=True), nullable=False),
+    Column("conversation_id", String(200), nullable=False),
+    Column("resource_type", String(64), nullable=False),
+    Column("tool_name", String(64), nullable=False),
+    Column("scope_hash", String(64), nullable=False, server_default=""),
+    Column("applied_filters", JSONB, nullable=False, server_default="{}"),
+    Column("sort_order", String(64), nullable=False, server_default="created_at_desc"),
+    Column("page_size", Integer, nullable=False, server_default="10"),
+    Column("total_count", Integer, nullable=True),
+    Column("returned_count", Integer, nullable=False, server_default="0"),
+    Column("range_start", Integer, nullable=False, server_default="0"),
+    Column("range_end", Integer, nullable=False, server_default="0"),
+    Column("has_next", Boolean, nullable=False, server_default="false"),
+    Column("has_previous", Boolean, nullable=False, server_default="false"),
+    Column("next_cursor", Text, nullable=True),
+    Column("previous_cursor", Text, nullable=True),
+    Column("displayed_items", JSONB, nullable=False, server_default="[]"),
+    Column("updated_at", DateTime(timezone=True), nullable=False, server_default=func.now()),
+    Column("expires_at", DateTime(timezone=True), nullable=False),
+    PrimaryKeyConstraint(
+        "org_id",
+        "user_id",
+        "conversation_id",
+        name="pk_conversation_pagination_states",
     ),
     schema=AGENT_SCHEMA,
 )

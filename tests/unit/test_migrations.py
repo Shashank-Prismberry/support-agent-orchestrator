@@ -26,7 +26,7 @@ def test_agent_alembic_configuration_uses_separate_migration_directory() -> None
 
     assert config.get_main_option("script_location") == str(root / "migrations")
     assert config.get_main_option("sqlalchemy.url") == ""
-    assert script_directory.get_heads() == ["20261217_05"]
+    assert script_directory.get_heads() == ["20261218_06"]
 
 
 def test_migration_context_is_explicitly_scoped_to_orchestrator() -> None:

@@ -96,17 +96,20 @@ class EvidenceRef(_ExecutionModel):
     summary: EvidenceSummary
 
 
-MAX_STRUCTURED_OUTPUT_ITEMS = 10
-MAX_STRUCTURED_OUTPUT_CHARACTERS = 4000
+MAX_STRUCTURED_OUTPUT_ITEMS = 50
+MAX_STRUCTURED_OUTPUT_CHARACTERS = 32768
 _FORBIDDEN_STRUCTURED_OUTPUT_KEYS: frozenset[str] = frozenset(
     {
         "approval_token",
         "auth_token",
         "authorization",
+        "cursor",
         "internal_service_key",
         "jwt",
         "jwt_token",
+        "next_cursor",
         "password",
+        "previous_cursor",
         "secret",
         "session_token",
         "x_internal_service_key",
@@ -212,7 +215,9 @@ class TaskResult(_ExecutionModel):
     task_id: TaskId
     status: TerminalTaskStatus
     summary: TaskSummary = ""
-    evidence: tuple[EvidenceRef, ...] = Field(default=(), max_length=10)
+    evidence: tuple[EvidenceRef, ...] = Field(
+        default=(), max_length=MAX_STRUCTURED_OUTPUT_ITEMS
+    )
     structured_outputs: tuple[dict[str, Any], ...] = Field(
         default=(), max_length=MAX_STRUCTURED_OUTPUT_ITEMS
     )

@@ -209,6 +209,7 @@ class MockMCPClient:
             required_map = {
                 "get_ticket_details": {"ticket.read:org", "ticket.read:own"},
                 "search_tickets": {"ticket.read:org", "ticket.read:own"},
+                "count_tickets": {"ticket.read:org", "ticket.read:own"},
                 "get_assigned_tickets": {"ticket.read:org"},
                 "get_ticket_summary": {"ticket.read:org"},
                 "create_ticket": {"ticket.write:org", "ticket.write:own"},
@@ -400,14 +401,14 @@ class MockMCPClient:
                 f"Invalid priority '{priority}'. Must be one of {sorted(VALID_TICKET_PRIORITIES)}.",
             )
 
-        limit = args.get("limit", 10)
+        limit = args.get("page_size") if args.get("page_size") is not None else args.get("limit", 10)
         offset = args.get("offset", 0)
 
-        if not isinstance(limit, int) or limit < 1 or limit > 50:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 50:
             return error_response(
                 "VALIDATION_ERROR", "Field 'limit' must be an integer between 1 and 50."
             )
-        if not isinstance(offset, int) or offset < 0:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             return error_response(
                 "VALIDATION_ERROR",
                 "Field 'offset' must be a non-negative integer.",
@@ -429,26 +430,76 @@ class MockMCPClient:
                 "Cannot combine 'unassigned_only' with 'assigned_to_me' or 'assigned_agent_id'.",
             )
 
+        items = [
+            {
+                "id": "769a2504-7c6c-5950-88f9-6382cfeafd12",
+                "ticket_id": "TCK-1001",
+                "title": f"Matching query: {query}"
+                if query
+                else "Subscription billing invoice issue",
+                "status": status or "open",
+                "priority": priority or "medium",
+                "category": category or "billing",
+                "channel": str(channel).lower() if channel else "web",
+                "product_name": args.get("product_name") or "AI Assistant Copilot",
+                "created_at": "2026-11-30T16:00:00Z",
+            }
+        ]
+        sort_order = str(args.get("sort_order") or "created_at_desc")
         return success_response(
             {
-                "total": 1,
-                "limit": limit,
-                "offset": offset,
-                "tickets": [
-                    {
-                        "ticket_id": "TCK-1001",
-                        "title": f"Matching query: {query}"
-                        if query
-                        else "Subscription billing invoice issue",
-                        "status": status or "open",
-                        "priority": priority or "medium",
-                        "category": category or "billing",
-                        "channel": str(channel).lower() if channel else "web",
-                        "product_name": args.get("product_name") or "AI Assistant Copilot",
-                    }
-                ],
+                "items": items,
+                "total_count": 1 if args.get("include_total", True) else None,
+                "page_size": limit,
+                "returned_count": len(items),
+                "has_next": False,
+                "has_previous": bool(args.get("cursor")),
+                "next_cursor": None,
+                "previous_cursor": None,
+                "applied_filters": {
+                    "query": query,
+                    "status": status,
+                    "priority": priority,
+                    "category": category,
+                    "channel": str(channel).lower() if channel else None,
+                },
+                "sort_order": sort_order,
             }
         )
+
+    def _handle_count_tickets(
+        self,
+        args: dict[str, Any],
+        _meta: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        status = args.get("status")
+        if status and status not in VALID_TICKET_STATUSES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid status '{status}'. Must be one of {sorted(VALID_TICKET_STATUSES)}.",
+            )
+        priority = args.get("priority")
+        if priority and priority not in VALID_TICKET_PRIORITIES:
+            return error_response(
+                "VALIDATION_ERROR",
+                f"Invalid priority '{priority}'. Must be one of {sorted(VALID_TICKET_PRIORITIES)}.",
+            )
+        payload: dict[str, Any] = {
+            "total_count": 12 if not status else 5,
+            "partial": False,
+            "applied_filters": {
+                "query": args.get("query"),
+                "status": status,
+                "priority": priority,
+                "category": args.get("category"),
+            },
+        }
+        if args.get("include_breakdown"):
+            payload["by_status"] = {"open": 5, "in_progress": 3, "resolved": 4}
+            payload["by_priority"] = {"medium": 7, "high": 5}
+            payload["by_category"] = {"billing": 6, "technical": 6}
+            payload["by_channel"] = {"web": 6, "chat": 6}
+        return success_response(payload)
 
     def _handle_get_assigned_tickets(
         self,
@@ -467,13 +518,13 @@ class MockMCPClient:
                 "VALIDATION_ERROR",
                 f"Invalid priority '{priority}'. Must be one of {sorted(VALID_TICKET_PRIORITIES)}.",
             )
-        limit = args.get("limit", 10)
+        limit = args.get("page_size") if args.get("page_size") is not None else args.get("limit", 10)
         offset = args.get("offset", 0)
-        if not isinstance(limit, int) or limit < 1 or limit > 50:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 50:
             return error_response(
                 "VALIDATION_ERROR", "Field 'limit' must be an integer between 1 and 50."
             )
-        if not isinstance(offset, int) or offset < 0:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             return error_response(
                 "VALIDATION_ERROR", "Field 'offset' must be a non-negative integer."
             )
@@ -483,22 +534,35 @@ class MockMCPClient:
             if unassigned_only
             else (args.get("agent_id") or "bbbbbbb1-1111-1111-1111-111111111111")
         )
+        items = [
+            {
+                "id": "TCK-1001" if not unassigned_only else "TCK-1002",
+                "ticket_id": "TCK-1001" if not unassigned_only else "TCK-1002",
+                "assigned_agent_id": agent_id,
+                "title": (
+                    "Unassigned backlog ticket"
+                    if unassigned_only
+                    else "Assigned ticket for support agent"
+                ),
+                "status": status or "open",
+                "priority": priority or "high",
+                "category": (args.get("category") or "billing"),
+                "created_at": "2026-11-30T16:00:00Z",
+            }
+        ]
         return success_response(
-            [
-                {
-                    "id": "TCK-1001" if not unassigned_only else "TCK-1002",
-                    "ticket_id": "TCK-1001" if not unassigned_only else "TCK-1002",
-                    "assigned_agent_id": agent_id,
-                    "title": (
-                        "Unassigned backlog ticket"
-                        if unassigned_only
-                        else "Assigned ticket for support agent"
-                    ),
-                    "status": status or "open",
-                    "priority": priority or "high",
-                    "category": (args.get("category") or "billing"),
-                }
-            ]
+            {
+                "items": items,
+                "total_count": 1 if args.get("include_total", True) else None,
+                "page_size": limit,
+                "returned_count": len(items),
+                "has_next": False,
+                "has_previous": bool(args.get("cursor")),
+                "next_cursor": None,
+                "previous_cursor": None,
+                "applied_filters": {"unassigned_only": unassigned_only, "status": status, "priority": priority},
+                "sort_order": str(args.get("sort_order") or "created_at_desc"),
+            }
         )
 
     def _handle_get_ticket_summary(
@@ -513,6 +577,9 @@ class MockMCPClient:
             return error_response(
                 "VALIDATION_ERROR", "'days' must be an integer between 1 and 365."
             )
+        status = args.get("status")
+        if status and str(status).lower() not in VALID_TICKET_STATUSES:
+            return error_response("VALIDATION_ERROR", f"Invalid status '{status}'.")
         category = args.get("category")
         if category and str(category).lower() not in VALID_TICKET_CATEGORIES:
             return error_response("VALIDATION_ERROR", f"Invalid category '{category}'.")
@@ -527,6 +594,7 @@ class MockMCPClient:
                 "org_id": "11111111-1111-1111-1111-111111111111",
                 "filters": {
                     "days": days,
+                    "status": str(status).lower() if status else None,
                     "category": str(category).lower() if category else None,
                     "priority": str(priority).lower() if priority else None,
                     "channel": str(channel).lower() if channel else None,
@@ -695,18 +763,31 @@ class MockMCPClient:
         str_id = str(ticket_id).strip()
         if str_id in ("NOT_FOUND", "non-existent", "99999"):
             return error_response("NOT_FOUND", f"Ticket with ID '{str_id}' not found.")
+        page_size = args.get("page_size") if args.get("page_size") is not None else args.get("limit", 50)
+        items = [
+            {
+                "id": "msg-1001",
+                "org_id": "11111111-1111-1111-1111-111111111111",
+                "ticket_id": str_id,
+                "sender_type": "customer",
+                "sender_id": "ccccccc1-1111-1111-1111-111111111111",
+                "body": "Please check my recent subscription invoice.",
+                "created_at": "2026-11-30T16:05:00Z",
+            }
+        ]
         return success_response(
-            [
-                {
-                    "id": "msg-1001",
-                    "org_id": "11111111-1111-1111-1111-111111111111",
-                    "ticket_id": str_id,
-                    "sender_type": "customer",
-                    "sender_id": "ccccccc1-1111-1111-1111-111111111111",
-                    "body": "Please check my recent subscription invoice.",
-                    "created_at": "2026-11-30T16:05:00Z",
-                }
-            ]
+            {
+                "items": items,
+                "total_count": 1 if args.get("include_total", True) else None,
+                "page_size": int(page_size or 50),
+                "returned_count": len(items),
+                "has_next": False,
+                "has_previous": bool(args.get("cursor")),
+                "next_cursor": None,
+                "previous_cursor": None,
+                "applied_filters": {"ticket_id": str_id},
+                "sort_order": str(args.get("sort_order") or "created_at_asc"),
+            }
         )
 
     def _handle_get_internal_notes(
@@ -720,16 +801,29 @@ class MockMCPClient:
         str_id = str(ticket_id).strip()
         if str_id in ("NOT_FOUND", "non-existent", "99999"):
             return error_response("NOT_FOUND", f"Ticket with ID '{str_id}' not found.")
+        page_size = args.get("page_size") if args.get("page_size") is not None else args.get("limit", 50)
+        items = [
+            {
+                "id": "note-9901",
+                "ticket_id": str_id,
+                "author_id": "bbbbbbb1-1111-1111-1111-111111111111",
+                "note": "Checked account billing logs.",
+                "created_at": "2026-11-30T16:10:00Z",
+            }
+        ]
         return success_response(
-            [
-                {
-                    "id": "note-9901",
-                    "ticket_id": str_id,
-                    "author_id": "bbbbbbb1-1111-1111-1111-111111111111",
-                    "note": "Checked account billing logs.",
-                    "created_at": "2026-11-30T16:10:00Z",
-                }
-            ]
+            {
+                "items": items,
+                "total_count": 1 if args.get("include_total", True) else None,
+                "page_size": int(page_size or 50),
+                "returned_count": len(items),
+                "has_next": False,
+                "has_previous": bool(args.get("cursor")),
+                "next_cursor": None,
+                "previous_cursor": None,
+                "applied_filters": {"ticket_id": str_id},
+                "sort_order": str(args.get("sort_order") or "created_at_asc"),
+            }
         )
 
     def _handle_add_ticket_message(
@@ -855,26 +949,39 @@ class MockMCPClient:
         status = args.get("status")
         if status and status not in {"paid", "pending", "refunded", "partially_refunded"}:
             return error_response("VALIDATION_ERROR", f"Invalid invoice status '{status}'.")
+        limit = args.get("page_size") if args.get("page_size") is not None else args.get("limit", 10)
+        items = [
+            {
+                "id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
+                "org_id": "11111111-1111-1111-1111-111111111111",
+                "customer_id": (
+                    args.get("customer_id") or "ccccccc2-2222-2222-2222-222222222222"
+                ),
+                "ticket_id": args.get("ticket_id") or "769a2504-7c6c-5950-88f9-6382cfeafd12",
+                "product_name": args.get("product_name") or "AI Assistant Copilot",
+                "amount": "500.00",
+                "currency": "USD",
+                "status": status or "paid",
+                "refunded_amount": "0.00",
+                "remaining_balance": "500.00",
+                "refund_eligible": True,
+                "created_at": "2026-11-20T10:00:00Z",
+                "updated_at": "2026-11-20T10:00:00Z",
+            }
+        ]
         return success_response(
-            [
-                {
-                    "id": "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f",
-                    "org_id": "11111111-1111-1111-1111-111111111111",
-                    "customer_id": (
-                        args.get("customer_id") or "ccccccc2-2222-2222-2222-222222222222"
-                    ),
-                    "ticket_id": args.get("ticket_id") or "769a2504-7c6c-5950-88f9-6382cfeafd12",
-                    "product_name": args.get("product_name") or "AI Assistant Copilot",
-                    "amount": "500.00",
-                    "currency": "USD",
-                    "status": status or "paid",
-                    "refunded_amount": "0.00",
-                    "remaining_balance": "500.00",
-                    "refund_eligible": True,
-                    "created_at": "2026-11-20T10:00:00Z",
-                    "updated_at": "2026-11-20T10:00:00Z",
-                }
-            ]
+            {
+                "items": items,
+                "total_count": 1 if args.get("include_total", True) else None,
+                "page_size": int(limit or 10),
+                "returned_count": len(items),
+                "has_next": False,
+                "has_previous": bool(args.get("cursor")),
+                "next_cursor": None,
+                "previous_cursor": None,
+                "applied_filters": {"status": status},
+                "sort_order": str(args.get("sort_order") or "created_at_desc"),
+            }
         )
 
     def _handle_get_invoice_details(
@@ -911,29 +1018,41 @@ class MockMCPClient:
         args: dict[str, Any],
         _meta: dict[str, Any] | None,
     ) -> dict[str, Any]:
-        limit = args.get("limit", 10)
+        limit = args.get("page_size") if args.get("page_size") is not None else args.get("limit", 10)
         offset = args.get("offset", 0)
-        if not isinstance(limit, int) or limit < 1 or limit > 50:
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > 50:
             return error_response("VALIDATION_ERROR", "Field 'limit' must be 1-50.")
-        if not isinstance(offset, int) or offset < 0:
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
             return error_response("VALIDATION_ERROR", "Field 'offset' must be >= 0.")
         query = args.get("query")
+        items = [
+            {
+                "id": "ccccccc2-2222-2222-2222-222222222222",
+                "org_id": "11111111-1111-1111-1111-111111111111",
+                "user_id": "ccccccc1-1111-1111-1111-111111111111",
+                "full_name": f"Charlie Lean ({query})" if query else "Charlie Lean",
+                "email": "charlie@customer.com",
+                "phone": "+1-555-0101",
+                "age": 29,
+                "gender": "non-binary",
+                "metadata": {"tier": "enterprise", "region": "us-east"},
+                "created_at": "2026-11-20T10:00:00Z",
+                "updated_at": "2026-11-20T10:00:00Z",
+            }
+        ]
         return success_response(
-            [
-                {
-                    "id": "ccccccc2-2222-2222-2222-222222222222",
-                    "org_id": "11111111-1111-1111-1111-111111111111",
-                    "user_id": "ccccccc1-1111-1111-1111-111111111111",
-                    "full_name": f"Charlie Lean ({query})" if query else "Charlie Lean",
-                    "email": "charlie@customer.com",
-                    "phone": "+1-555-0101",
-                    "age": 29,
-                    "gender": "non-binary",
-                    "metadata": {"tier": "enterprise", "region": "us-east"},
-                    "created_at": "2026-11-20T10:00:00Z",
-                    "updated_at": "2026-11-20T10:00:00Z",
-                }
-            ]
+            {
+                "items": items,
+                "total_count": 1 if args.get("include_total", True) else None,
+                "page_size": limit,
+                "returned_count": len(items),
+                "has_next": False,
+                "has_previous": bool(args.get("cursor")),
+                "next_cursor": None,
+                "previous_cursor": None,
+                "applied_filters": {"query": query},
+                "sort_order": str(args.get("sort_order") or "created_at_desc"),
+            }
         )
 
     def _handle_get_customer_profile(

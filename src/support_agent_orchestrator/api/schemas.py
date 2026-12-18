@@ -130,6 +130,7 @@ class ConversationMessageItemResponse(BaseModel):
     role: Literal["human", "ai"]
     content: str
     message_order: int
+    metadata: dict[str, Any] | None = None
     created_at: datetime
 
 

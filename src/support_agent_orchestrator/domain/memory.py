@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +21,7 @@ class PersistedSessionMessage(BaseModel):
     role: PersistedMessageRole
     content: str = Field(min_length=1)
     message_order: int = Field(ge=1)
+    metadata: dict[str, Any] | None = None
     created_at: datetime
 
 

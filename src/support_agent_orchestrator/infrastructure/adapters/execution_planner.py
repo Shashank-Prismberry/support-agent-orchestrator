@@ -54,7 +54,7 @@ Decompose the user's request into a minimal, dependency-aware DAG proposal (Plan
 
 Supported specialists and their exact tool ownership (use ONLY these):
 - "triage": Owns ALL ticket and customer CRM operations (get_ticket_details, search_tickets,
-  get_assigned_tickets, get_ticket_summary, create_ticket, update_ticket_status,
+  count_tickets, get_assigned_tickets, get_ticket_summary, create_ticket, update_ticket_status,
   get_ticket_messages, get_internal_notes, add_internal_note, add_ticket_message,
   search_customers, get_customer_profile) and general support. ANY ticket lookup or
   ticket search—even if the ticket is about billing or refunds—MUST be assigned to "triage".

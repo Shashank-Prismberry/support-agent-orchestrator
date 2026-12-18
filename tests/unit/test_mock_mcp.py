@@ -85,8 +85,18 @@ async def test_successful_invocations():
     )
     assert not res.is_error
     assert res.structured_content["success"] is True
-    assert len(res.structured_content["data"]["tickets"]) == 1
-    assert res.structured_content["data"]["limit"] == 5
+    assert len(res.structured_content["data"]["items"]) == 1
+    assert res.structured_content["data"]["page_size"] == 5
+
+    # 2b. count_tickets
+    res = await client.call_tool(
+        "count_tickets",
+        {"status": "open", "include_breakdown": True},
+        meta=auth,
+    )
+    assert not res.is_error
+    assert res.structured_content["success"] is True
+    assert res.structured_content["data"]["total_count"] == 5
 
     # 3. create_ticket
     res = await client.call_tool(
@@ -155,7 +165,7 @@ async def test_successful_invocations():
     )
     assert not res.is_error
     assert res.structured_content["success"] is True
-    assert isinstance(res.structured_content["data"], list)
+    assert isinstance(res.structured_content["data"]["items"], list)
 
     res = await client.call_tool(
         "search_tickets",
@@ -163,7 +173,7 @@ async def test_successful_invocations():
         meta=auth,
     )
     assert not res.is_error
-    assert res.structured_content["data"]["tickets"][0]["channel"] == "chat"
+    assert res.structured_content["data"]["items"][0]["channel"] == "chat"
 
     # 8. get_ticket_summary
     res = await client.call_tool("get_ticket_summary", {"days": 30}, meta=auth)
@@ -173,12 +183,12 @@ async def test_successful_invocations():
     # 9. get_ticket_messages
     res = await client.call_tool("get_ticket_messages", {"ticket_id": "TCK-1001"}, meta=auth)
     assert not res.is_error
-    assert len(res.structured_content["data"]) == 1
+    assert len(res.structured_content["data"]["items"]) == 1
 
     # 10. list_invoices & get_invoice_details
     res = await client.call_tool("list_invoices", {"status": "paid"}, meta=auth)
     assert not res.is_error
-    assert len(res.structured_content["data"]) == 1
+    assert len(res.structured_content["data"]["items"]) == 1
 
     res = await client.call_tool(
         "get_invoice_details",
@@ -191,7 +201,7 @@ async def test_successful_invocations():
     # 11. search_customers & get_customer_profile
     res = await client.call_tool("search_customers", {"query": "Charlie"}, meta=auth)
     assert not res.is_error
-    assert len(res.structured_content["data"]) == 1
+    assert len(res.structured_content["data"]["items"]) == 1
 
     res = await client.call_tool("get_customer_profile", {}, meta=auth)
     assert not res.is_error
@@ -579,8 +589,12 @@ async def test_live_mcp_schema_parity():
             "status",
             "priority",
             "category",
+            "sort_order",
+            "cursor",
+            "page_size",
             "limit",
             "offset",
+            "include_total",
             "customer_id",
             "assigned_to_me",
             "assigned_agent_id",
@@ -590,17 +604,37 @@ async def test_live_mcp_schema_parity():
             "created_after",
             "created_before",
         },
+        "count_tickets": {
+            "query",
+            "status",
+            "priority",
+            "category",
+            "customer_id",
+            "assigned_to_me",
+            "assigned_agent_id",
+            "unassigned_only",
+            "channel",
+            "product_name",
+            "created_after",
+            "created_before",
+            "include_breakdown",
+        },
         "get_assigned_tickets": {
             "agent_id",
             "unassigned_only",
             "status",
             "priority",
             "category",
+            "sort_order",
+            "cursor",
+            "page_size",
             "limit",
             "offset",
+            "include_total",
         },
         "get_ticket_summary": {
             "days",
+            "status",
             "category",
             "priority",
             "channel",
@@ -620,11 +654,38 @@ async def test_live_mcp_schema_parity():
             "idempotency_key",
         },
         "update_ticket_status": {"ticket_id", "status", "resolution", "idempotency_key"},
-        "get_ticket_messages": {"ticket_id", "limit", "offset"},
-        "get_internal_notes": {"ticket_id", "limit", "offset"},
+        "get_ticket_messages": {
+            "ticket_id",
+            "sort_order",
+            "cursor",
+            "page_size",
+            "limit",
+            "offset",
+            "include_total",
+        },
+        "get_internal_notes": {
+            "ticket_id",
+            "sort_order",
+            "cursor",
+            "page_size",
+            "limit",
+            "offset",
+            "include_total",
+        },
         "add_internal_note": {"ticket_id", "note", "idempotency_key"},
         "add_ticket_message": {"ticket_id", "body", "sender_type", "idempotency_key"},
-        "list_invoices": {"customer_id", "ticket_id", "status", "product_name", "limit", "offset"},
+        "list_invoices": {
+            "customer_id",
+            "ticket_id",
+            "status",
+            "product_name",
+            "sort_order",
+            "cursor",
+            "page_size",
+            "limit",
+            "offset",
+            "include_total",
+        },
         "get_invoice_details": {"invoice_id"},
         "issue_refund": {
             "invoice_id",
@@ -633,12 +694,21 @@ async def test_live_mcp_schema_parity():
             "idempotency_key",
             "approval_token",
         },
-        "search_customers": {"query", "limit", "offset"},
+        "search_customers": {
+            "query",
+            "sort_order",
+            "cursor",
+            "page_size",
+            "limit",
+            "offset",
+            "include_total",
+        },
         "get_customer_profile": {"customer_id"},
     }
     expected_required = {
         "get_ticket_details": ["ticket_id"],
         "search_tickets": [],
+        "count_tickets": [],
         "get_assigned_tickets": [],
         "get_ticket_summary": [],
         "create_ticket": [],

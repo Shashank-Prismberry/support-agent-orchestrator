@@ -136,10 +136,16 @@ def _extract_reply_text(
     raise ValueError("Workflow completed without a customer-facing response")
 
 
-def _extract_completed_tools(workflow_result: WorkflowResult | None) -> list[str]:
-    if workflow_result is None:
-        return []
+def _extract_completed_tools(
+    workflow_result: WorkflowResult | None,
+    *,
+    turn_result: SessionTurnResult | None = None,
+) -> list[str]:
     tools: list[str] = []
+    if turn_result is not None and isinstance(turn_result.tool_used, str) and turn_result.tool_used:
+        tools.append(turn_result.tool_used)
+    if workflow_result is None:
+        return list(dict.fromkeys(tools))
     outcome = workflow_result.aggregated_outcome
     if outcome is not None and getattr(outcome, "evidence", None):
         for ref in outcome.evidence:
@@ -520,7 +526,7 @@ class RedisChatJobProcessor:
             await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
             return "waiting_for_approval"
 
-        for tool_name in _extract_completed_tools(workflow_result):
+        for tool_name in _extract_completed_tools(workflow_result, turn_result=turn_result):
             await emit("tool_call", {"tool": tool_name, "status": "completed"})
 
         raw_created_id = _extract_created_ticket_id_from_evidence(workflow_result)
@@ -530,7 +536,8 @@ class RedisChatJobProcessor:
             workflow_result=workflow_result,
         )
         is_direct_creation = (
-            raw_created_id is not None
+            workflow_result is not None
+            and raw_created_id is not None
             and escalated_ticket_id == raw_created_id
             and not should_escalate_workflow(workflow_result, conversation_channel=channel)[0]
         )
@@ -539,20 +546,41 @@ class RedisChatJobProcessor:
         for chunk in _chunk_reply_tokens(reply):
             await emit("token", {"text": chunk})
 
-        await emit(
-            "done",
-            {
-                "thread_id": str(job.thread_id),
-                "reply": reply,
-                "created_ticket_id": raw_created_id if is_direct_creation else None,
-                "escalated_ticket_id": None if is_direct_creation else escalated_ticket_id,
-                "ticket_action": (
-                    "created"
-                    if is_direct_creation
-                    else ("escalated" if escalated_ticket_id else None)
-                ),
-            },
-        )
+        done_payload: dict[str, Any] = {
+            "thread_id": str(job.thread_id),
+            "reply": reply,
+            "created_ticket_id": raw_created_id if is_direct_creation else None,
+            "escalated_ticket_id": None if is_direct_creation else escalated_ticket_id,
+            "ticket_action": (
+                "created"
+                if is_direct_creation
+                else ("escalated" if escalated_ticket_id else None)
+            ),
+        }
+        structured_result = turn_result.structured_result if turn_result is not None else None
+        citations = list(turn_result.citations) if turn_result is not None and turn_result.citations else []
+        if not citations and workflow_result is not None and workflow_result.aggregated_outcome is not None:
+            for ref in getattr(workflow_result.aggregated_outcome, "evidence", ()) or ():
+                citations.append(
+                    {
+                        "source_type": str(getattr(ref, "source_type", None) or "system"),
+                        "identifier": str(getattr(ref, "identifier", None) or ""),
+                        "summary": str(getattr(ref, "summary", None) or ""),
+                    }
+                )
+        if structured_result is not None or citations:
+            done_payload["metadata"] = {
+                "structured_result": structured_result,
+                "citations": citations,
+                "tool_used": turn_result.tool_used if turn_result is not None else None,
+                "fast_path": bool(turn_result.fast_path) if turn_result is not None else False,
+            }
+            if structured_result is not None:
+                done_payload["structured_result"] = structured_result
+            if citations:
+                done_payload["citations"] = citations
+
+        await emit("done", done_payload)
         # Ack ONLY after terminal done event + job:result are durably written & published.
         await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
         return "completed"

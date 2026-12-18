@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import Any
 from uuid import UUID, uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -130,6 +131,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
         content: str,
         lease_owner: str | None = None,
         ticket_id: UUID | None = None,
+        metadata_json: dict[str, Any] | None = None,
     ) -> None:
         if not isinstance(content, str) or not content.strip():
             raise ValueError("Assistant response content must be non-empty")
@@ -207,6 +209,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                             execution_id=execution_id,
                             ticket_id=resolved_ticket_id,
                             content=content,
+                            metadata_json=metadata_json,
                         )
                     )
                 except IntegrityError as exc:
@@ -690,6 +693,27 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
         async with self._session_factory() as session:
             return await session.scalar(stmt)
 
+    async def get_assistant_metadata(
+        self,
+        *,
+        execution_id: UUID,
+        scope: TrustedRequestScope,
+    ) -> dict[str, Any] | None:
+        stmt = (
+            select(session_messages.c.metadata_json)
+            .where(
+                session_messages.c.execution_id == execution_id,
+                session_messages.c.org_id == scope.org_id,
+                session_messages.c.user_id == scope.user_id,
+                session_messages.c.conversation_id == scope.conversation_id,
+                session_messages.c.role == "ai",
+            )
+            .limit(1)
+        )
+        async with self._session_factory() as session:
+            val = await session.scalar(stmt)
+            return dict(val) if isinstance(val, dict) else None
+
     async def load_messages_with_metadata(
         self,
         scope: TrustedRequestScope,
@@ -806,6 +830,27 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
         )
         async with self._session_factory() as session:
             return await session.scalar(stmt)
+
+    async def get_assistant_metadata(
+        self,
+        *,
+        execution_id: UUID,
+        scope: TrustedRequestScope,
+    ) -> dict[str, Any] | None:
+        stmt = (
+            select(session_messages.c.metadata_json)
+            .where(
+                session_messages.c.execution_id == execution_id,
+                session_messages.c.org_id == scope.org_id,
+                session_messages.c.user_id == scope.user_id,
+                session_messages.c.conversation_id == scope.conversation_id,
+                session_messages.c.role == "ai",
+            )
+            .limit(1)
+        )
+        async with self._session_factory() as session:
+            val = await session.scalar(stmt)
+            return dict(val) if isinstance(val, dict) else None
 
     async def list_conversations(
         self,
@@ -1000,6 +1045,7 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                 session_messages.c.role,
                 session_messages.c.content,
                 session_messages.c.message_order,
+                session_messages.c.metadata_json,
                 session_messages.c.created_at,
             )
             .where(conditions)
@@ -1029,6 +1075,11 @@ class PostgresSessionMemoryRepository(SessionMemoryRepository, ConversationHisto
                     role=row.role,
                     content=row.content,
                     message_order=row.message_order,
+                    metadata=(
+                        dict(raw_meta)
+                        if isinstance((raw_meta := getattr(row, "metadata_json", None)), dict)
+                        else None
+                    ),
                     created_at=row.created_at,
                 )
                 for row in rows

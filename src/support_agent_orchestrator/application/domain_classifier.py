@@ -101,7 +101,9 @@ _SUPPORT_CONCEPT_RE = re.compile(
     r"integrat(?:e|ion)|connect\s+to\s+(?:your|the|our)\s+(?:api|platform|service)|"
     r"internal\s+notes?|agent\s+notes?|private\s+notes?|draft\s+(?:a\s+)?(?:reply|response)|"
     r"customer\s+(?:reply|response|profile|complaint|directory|record)|rewrite\s+.*(?:reply|response)|"
-    r"translate\s+.*(?:customer|support)\s+(?:reply|response)|recommend\s+support\s+actions?)\b"
+    r"translate\s+.*(?:customer|support)\s+(?:reply|response)|recommend\s+support\s+actions?|"
+    r"(?:critical|high[\s-]priority|billing|latest|oldest|unassigned|assigned|open|resolved|closed)\s+tickets?|"
+    r"(?:how\s+many|count(?:\s+of)?|summarize\s+all|export(?:\s+all)?|filter|paginate|sort)\s+.*tickets?)\b"
     # Hinglish / Hindi / Punjabi support & billing cues
     r"|\b(?:shikayat|madad|khata|paisa|wapas|band\s+ho|kaam\s+nahi|chalta\s+nahi|"
     r"mera\s+ticket|mera\s+bill|mera\s+invoice|mera\s+internet|mera\s+refund|"
@@ -202,7 +204,8 @@ _OUT_OF_SCOPE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "entertainment",
         re.compile(
             r"(?i)(?:"
-            r"\b(?:tell\s+me\s+a\s+joke|tell\s+a\s+joke|joke\s+sunao|chutkula|play\s+a\s+game|"
+            r"\b(?:tell\s+(?:me\s+)?(?:a|another)\s+joke|(?:next|another)\s+joke|joke\s+sunao|chutkula|play\s+a\s+game|"
+            r"(?:basketball|football|soccer|cricket|baseball)\s+(?:scores?|match(?:es)?|games?|stats?)|"
             r"trivia\s+questions?|ask\s+me\s+trivia|random\s+fact|predict\s+my\s+future|horoscope|astrology)\b"
             r"|चुटकुला|मज़ाक|ਮਜ਼ਾਕ"
             r")"
@@ -236,6 +239,22 @@ _FOLLOW_UP_PHRASE_RE = re.compile(
     r"explain\s+that(?:\s+(?:error|code|charge|invoice|further))?|tell\s+me\s+more(?:\s+about\s+that)?|"
     r"how\s+(?:do\s+i|can\s+i)\s+fix\s+(?:it|that|this)|what\s+about\s+(?:that|it|the\s+other\s+one)|"
     r"and\s+when\s+will\s+that\s+(?:be\s+fixed|resolve)|is\s+there\s+an\s+update\s+on\s+that)[\s?!.]*$"
+)
+
+_PAGINATION_FOLLOW_UP_RE = re.compile(
+    r"(?i)^(?:please\s+)?(?:"
+    r"(?:show\s+|load\s+|get\s+)?next(?:\s+(?:page|set|results?|\d{1,3}))?"
+    r"|(?:show|load|give\s+me)\s+more(?:\s+(?:tickets?|results?|records?))?"
+    r"|\bmore\b"
+    r"|(?:show\s+|load\s+)?prev(?:ious)?(?:\s+(?:page|set|\d{1,3}))?"
+    r"|(?:go\s+)?back(?:\s+(?:a\s+page|to\s+(?:the\s+)?previous(?:\s+page)?))?"
+    r"|summarize\s+(?:these|those|them|the\s+(?:displayed|current|above|visible)(?:\s+page)?)(?:\s+tickets?)?"
+    r"|(?:open|show|view|get|display|inspect)\s+(?:details\s+(?:for|of)\s+)?(?:the\s+)?"
+    r"(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|"
+    r"eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|"
+    r"eighteenth|nineteenth|twentieth|last|\d{1,2}(?:st|nd|rd|th)?)\s+(?:ticket|item|one)(?:\s+details)?"
+    r"|(?:open|show|view|inspect)\s+(?:ticket\s+)?#\d{1,2}"
+    r")[\s?!.]*$"
 )
 
 _TECH_AMBIGUOUS_CONCEPT_RE = re.compile(
@@ -454,6 +473,7 @@ def _classify_single_clause(
     domain_config: OrganizationDomainConfig,
     conversation_context: Sequence[AnyMessage | RoutingMessage],
     active_ticket_id: str | None,
+    has_active_pagination: bool = False,
 ) -> tuple[DomainClassification, float, float, str]:
     cleaned = _strip_redaction_prefix(clause)
     if not cleaned:
@@ -469,10 +489,19 @@ def _classify_single_clause(
     if _GREETING_BASE_RE.match(stripped_punct):
         return "GREETING", 0.9, 0.0, "greeting"
 
-    # Follow-up reference check against prior context
-    if _FOLLOW_UP_PHRASE_RE.match(cleaned):
-        if _has_active_support_context(conversation_context, domain_config) or active_ticket_id:
-            return "SUPPORT_FOLLOW_UP", 0.85, 0.0, "contextual_support_followup"
+    # Follow-up reference check against prior context (explicitly after out-of-scope check if decoy words present)
+    if _FOLLOW_UP_PHRASE_RE.match(cleaned) or _PAGINATION_FOLLOW_UP_RE.match(cleaned):
+        if (
+            _has_active_support_context(conversation_context, domain_config)
+            or active_ticket_id
+            or has_active_pagination
+        ):
+            reason = (
+                "contextual_pagination_followup"
+                if _PAGINATION_FOLLOW_UP_RE.match(cleaned)
+                else "contextual_support_followup"
+            )
+            return "SUPPORT_FOLLOW_UP", 0.9, 0.0, reason
         return "AMBIGUOUS", 0.2, 0.2, "missing_followup_context"
 
     # Special case: borderline "Explain JWT authentication" without product mention
@@ -554,6 +583,7 @@ class HybridDomainClassifier:
         channel: ConversationChannel = "customer",
         conversation_context: Sequence[AnyMessage | RoutingMessage] = (),
         active_ticket_id: str | None = None,
+        has_active_pagination: bool = False,
     ) -> DomainGuardrailDecision:
         """Evaluate request before expensive LLM analysis, RAG retrieval, or MCP execution."""
         domain_config = resolve_organization_domain_config(
@@ -628,6 +658,7 @@ class HybridDomainClassifier:
                     domain_config=domain_config,
                     conversation_context=conversation_context,
                     active_ticket_id=active_ticket_id,
+                    has_active_pagination=has_active_pagination,
                 )
                 max_in = max(max_in, in_s)
                 max_out = max(max_out, out_s)
@@ -674,6 +705,7 @@ class HybridDomainClassifier:
             domain_config=domain_config,
             conversation_context=conversation_context,
             active_ticket_id=active_ticket_id,
+            has_active_pagination=has_active_pagination,
         )
         if classification in OUT_OF_SCOPE_CLASSIFICATIONS:
             return DomainGuardrailDecision(

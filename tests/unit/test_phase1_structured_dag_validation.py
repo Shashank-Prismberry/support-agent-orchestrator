@@ -181,7 +181,7 @@ def test_extract_mcp_structured_outputs_billing_and_bounds() -> None:
     detail_records = _extract_mcp_structured_outputs("get_invoice_details", details)
     assert detail_records == (details,)
 
-    many = [{"id": f"inv-{i}", "status": "paid"} for i in range(25)]
+    many = [{"id": f"inv-{i}", "status": "paid"} for i in range(MAX_STRUCTURED_OUTPUT_ITEMS + 10)]
     bounded = _extract_mcp_structured_outputs("list_invoices", many)
     assert len(bounded) == MAX_STRUCTURED_OUTPUT_ITEMS
 

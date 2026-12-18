@@ -19,6 +19,7 @@ from support_agent_orchestrator.infrastructure.adapters.mock_mcp import MockMCPC
 CONTRACT_REQUIRED_ARGUMENTS: dict[str, list[str]] = {
     "get_ticket_details": ["ticket_id"],
     "search_tickets": [],
+    "count_tickets": [],
     "get_assigned_tickets": [],
     "get_ticket_summary": [],
     "create_ticket": [],
@@ -36,6 +37,21 @@ CONTRACT_REQUIRED_ARGUMENTS: dict[str, list[str]] = {
 CONTRACT_ARGUMENTS: dict[str, set[str]] = {
     "get_ticket_details": {"ticket_id"},
     "search_tickets": {"query", "status", "limit"},
+    "count_tickets": {
+        "query",
+        "status",
+        "priority",
+        "category",
+        "customer_id",
+        "assigned_to_me",
+        "assigned_agent_id",
+        "unassigned_only",
+        "channel",
+        "product_name",
+        "created_after",
+        "created_before",
+        "include_breakdown",
+    },
     "get_assigned_tickets": {
         "agent_id",
         "unassigned_only",
@@ -77,7 +93,11 @@ EXTENSION_ARGUMENTS: dict[str, set[str]] = {
     "search_tickets": {
         "priority",
         "category",
+        "sort_order",
+        "cursor",
+        "page_size",
         "offset",
+        "include_total",
         "customer_id",
         "assigned_to_me",
         "assigned_agent_id",
@@ -87,6 +107,12 @@ EXTENSION_ARGUMENTS: dict[str, set[str]] = {
         "created_after",
         "created_before",
     },
+    "get_assigned_tickets": {"sort_order", "cursor", "page_size", "include_total"},
+    "get_ticket_summary": {"status"},
+    "get_ticket_messages": {"sort_order", "cursor", "page_size", "include_total"},
+    "get_internal_notes": {"sort_order", "cursor", "page_size", "include_total"},
+    "list_invoices": {"sort_order", "cursor", "page_size", "include_total"},
+    "search_customers": {"sort_order", "cursor", "page_size", "include_total"},
     "create_ticket": {"subject", "channel", "product_name", "invoice_id"},
     "update_ticket_status": {"resolution"},
 }
@@ -106,6 +132,7 @@ FORBIDDEN_MODEL_VISIBLE_FIELDS = frozenset(
 VALID_ARGUMENTS = [
     ("get_ticket_details", {"ticket_id": "769a2504-7c6c-5950-88f9-6382cfeafd12"}),
     ("search_tickets", {"query": "invoice", "status": "open", "limit": 10, "channel": "web"}),
+    ("count_tickets", {"status": "open", "include_breakdown": True}),
     ("get_assigned_tickets", {"unassigned_only": True, "status": "open", "limit": 5}),
     ("get_ticket_summary", {"days": 30, "category": "billing", "assigned_to_me": True}),
     (
@@ -170,6 +197,7 @@ def test_tool_names_match_the_shared_contract() -> None:
     assert CANONICAL_TOOL_NAMES == (
         "get_ticket_details",
         "search_tickets",
+        "count_tickets",
         "get_assigned_tickets",
         "get_ticket_summary",
         "create_ticket",

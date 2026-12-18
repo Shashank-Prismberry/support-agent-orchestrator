@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Literal
+import inspect
+from typing import Any, Literal
 from uuid import UUID
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -19,6 +20,7 @@ from support_agent_orchestrator.application.acceptance import (
 )
 from support_agent_orchestrator.application.context_assembly import ContextAssemblyService
 from support_agent_orchestrator.application.ingress import RequestGraphInvoker
+from support_agent_orchestrator.application.pagination_router import ConversationalPaginationRouter
 from support_agent_orchestrator.application.specialist_executor import (
     execution_idempotency_scope,
     request_approval_token,
@@ -109,6 +111,40 @@ class SessionTurnResult:
     response_text: str | None = None
     disposition: str | None = None
     workflow_result: WorkflowResult | None = None
+    structured_result: dict[str, Any] | None = None
+    citations: list[dict[str, Any]] = field(default_factory=list)
+    tool_used: str | None = None
+    fast_path: bool = False
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+    return kwarg_name in sig.parameters
+
+
+def _extract_evidence_citations(workflow_result: WorkflowResult | None) -> list[dict[str, Any]]:
+    if workflow_result is None or workflow_result.aggregated_outcome is None:
+        return []
+    citations: list[dict[str, Any]] = []
+    for ref in getattr(workflow_result.aggregated_outcome, "evidence", ()) or ():
+        source_type = getattr(ref, "source_type", None)
+        identifier = getattr(ref, "identifier", None)
+        summary = getattr(ref, "summary", None)
+        if identifier or summary:
+            citations.append(
+                {
+                    "source_type": str(source_type or "system"),
+                    "identifier": str(identifier or ""),
+                    "summary": str(summary or ""),
+                }
+            )
+    return citations
 
 
 def extract_final_assistant_response(result: WorkflowResult) -> str:
@@ -138,12 +174,14 @@ class SessionOrchestrationService:
         context_assembler: ContextAssemblyService,
         graph: RequestGraphInvoker,
         approval_client: RefundApprovalClient | None = None,
+        pagination_router: ConversationalPaginationRouter | None = None,
     ) -> None:
         self._acceptance = acceptance_service
         self._memory = memory_repository
         self._context_assembler = context_assembler
         self._graph = graph
         self._approval_client = approval_client
+        self._pagination_router = pagination_router
 
     async def handle_turn(
         self,
@@ -200,10 +238,38 @@ class SessionOrchestrationService:
                     raise MissingAssistantResponseError(
                         "Completed duplicate execution has no persisted assistant response"
                     )
+                meta_loader = getattr(self._memory, "get_assistant_metadata", None)
+                raw_meta = (
+                    await meta_loader(execution_id=acceptance.execution_id, scope=scope)
+                    if callable(meta_loader)
+                    else None
+                )
+                replayed_structured = (
+                    raw_meta.get("structured_result") if isinstance(raw_meta, Mapping) else None
+                )
+                replayed_citations = (
+                    list(raw_meta.get("citations") or [])
+                    if isinstance(raw_meta, Mapping)
+                    else []
+                )
+                replayed_tool = (
+                    raw_meta.get("tool_used") if isinstance(raw_meta, Mapping) else None
+                )
+                replayed_fast = (
+                    bool(raw_meta.get("fast_path", False))
+                    if isinstance(raw_meta, Mapping)
+                    else False
+                )
                 return SessionTurnResult(
                     outcome="replayed",
                     execution_id=acceptance.execution_id,
                     response_text=replayed_text,
+                    structured_result=(
+                        dict(replayed_structured) if isinstance(replayed_structured, Mapping) else None
+                    ),
+                    citations=replayed_citations,
+                    tool_used=str(replayed_tool) if replayed_tool else None,
+                    fast_path=replayed_fast,
                 )
             if exec_status == "waiting_for_approval":
                 return SessionTurnResult(
@@ -232,6 +298,46 @@ class SessionOrchestrationService:
                 current_message=message_text,
                 exclude_message_id=acceptance.message_id,
             )
+
+            if self._pagination_router is not None:
+                fast_outcome = await self._pagination_router.maybe_handle(
+                    scope=scope,
+                    user_context=user_context,
+                    message_text=message_text,
+                    conversation_channel=resolved_channel,
+                    conversation_context=assembled.messages,
+                    ticket_id=str(parsed_ticket_id) if parsed_ticket_id else ticket_id,
+                )
+                if fast_outcome is not None:
+                    metadata_payload: dict[str, Any] = {
+                        "structured_result": fast_outcome.structured_result,
+                        "citations": fast_outcome.citations,
+                        "tool_used": fast_outcome.tool_used,
+                        "fast_path": True,
+                    }
+                    fast_complete_kwargs: dict[str, object] = {
+                        "execution_id": execution_id,
+                        "scope": scope,
+                        "content": fast_outcome.response_text,
+                    }
+                    if lease_owner is not None:
+                        fast_complete_kwargs["lease_owner"] = lease_owner
+                    if parsed_ticket_id is not None:
+                        fast_complete_kwargs["ticket_id"] = parsed_ticket_id
+                    if _accepts_kwarg(self._memory.complete_turn, "metadata_json"):
+                        fast_complete_kwargs["metadata_json"] = metadata_payload
+                    await self._memory.complete_turn(**fast_complete_kwargs)  # type: ignore[arg-type]
+                    return SessionTurnResult(
+                        outcome="executed",
+                        execution_id=execution_id,
+                        response_text=fast_outcome.response_text,
+                        disposition="fast_path",
+                        structured_result=fast_outcome.structured_result,
+                        citations=fast_outcome.citations,
+                        tool_used=fast_outcome.tool_used,
+                        fast_path=True,
+                    )
+
             thread_id = derive_thread_id(scope, channel=resolved_channel)
             has_existing_checkpoint = False
             if getattr(self._graph, "has_checkpointer", False) and hasattr(
@@ -274,6 +380,19 @@ class SessionOrchestrationService:
                 )
 
             response_text = extract_final_assistant_response(workflow_result)
+            citations = _extract_evidence_citations(workflow_result)
+            structured_result = (
+                dict(workflow_result.structured_result)
+                if isinstance(getattr(workflow_result, "structured_result", None), Mapping)
+                else None
+            )
+            metadata_payload_norm: dict[str, Any] | None = None
+            if structured_result is not None or citations:
+                metadata_payload_norm = {
+                    "structured_result": structured_result,
+                    "citations": citations,
+                    "fast_path": False,
+                }
             complete_kwargs: dict[str, object] = {
                 "execution_id": execution_id,
                 "scope": scope,
@@ -283,6 +402,10 @@ class SessionOrchestrationService:
                 complete_kwargs["lease_owner"] = lease_owner
             if parsed_ticket_id is not None:
                 complete_kwargs["ticket_id"] = parsed_ticket_id
+            if metadata_payload_norm is not None and _accepts_kwarg(
+                self._memory.complete_turn, "metadata_json"
+            ):
+                complete_kwargs["metadata_json"] = metadata_payload_norm
             await self._memory.complete_turn(**complete_kwargs)  # type: ignore[arg-type]
             return SessionTurnResult(
                 outcome="executed",
@@ -290,6 +413,8 @@ class SessionOrchestrationService:
                 response_text=response_text,
                 disposition=workflow_result.disposition,
                 workflow_result=workflow_result,
+                structured_result=structured_result,
+                citations=citations,
             )
         except asyncio.CancelledError:
             cancel_kwargs: dict[str, object] = {"execution_id": execution_id, "scope": scope}

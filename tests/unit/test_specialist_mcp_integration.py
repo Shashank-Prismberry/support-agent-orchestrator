@@ -206,6 +206,55 @@ def test_search_summary_uses_total_not_returned_count() -> None:
     assert "TCK-1" in summary
 
 
+def test_search_summary_and_evidence_include_all_10_tickets_without_cursor_leak() -> None:
+    from support_agent_orchestrator.application.specialist_executor import (
+        _build_mcp_evidence,
+        _extract_mcp_structured_outputs,
+    )
+
+    payload = {
+        "items": [
+            {
+                "id": f"11111111-1111-1111-1111-1111111111{i:02d}",
+                "title": f"Ticket title {i}",
+                "status": "open",
+                "priority": "high",
+                "created_at": f"2026-12-01T00:{i:02d}:00Z",
+            }
+            for i in range(10)
+        ],
+        "total_count": 42,
+        "page_size": 10,
+        "returned_count": 10,
+        "has_next": True,
+        "has_previous": False,
+        "next_cursor": "secret-raw-cursor-token",
+        "previous_cursor": None,
+        "sort_order": "created_at_desc",
+    }
+    evidence = _build_mcp_evidence("search_tickets", payload)
+    assert len(evidence) == 10
+    structured = _extract_mcp_structured_outputs("search_tickets", payload)
+    assert len(structured) == 10
+    assert all("next_cursor" not in item and "cursor" not in item for item in structured)
+    summary = _format_mcp_success_summary("search_tickets", payload)
+    assert "Found 42 matching tickets" in summary
+    assert "secret-raw-cursor-token" not in summary
+
+
+def test_search_summary_never_invents_total_when_total_count_is_none() -> None:
+    summary = _format_mcp_success_summary(
+        "search_tickets",
+        {
+            "items": [{"id": "TCK-1", "status": "open", "title": "Timed out count test"}],
+            "total_count": None,
+            "has_next": True,
+        },
+    )
+    assert "more results exist" in summary
+    assert "Found 1" not in summary
+
+
 def test_search_summary_falls_back_to_returned_count_and_handles_empty() -> None:
     summary = _format_mcp_success_summary(
         "search_tickets",
@@ -236,10 +285,11 @@ def test_unexpected_success_shape_has_neutral_summary(payload: object) -> None:
 
 @pytest.mark.asyncio
 async def test_triage_can_invoke_all_permitted_tools():
-    """Triage specialist can invoke all 12 permitted tools via ProductionMCPClient."""
+    """Triage specialist can invoke all 13 permitted tools via ProductionMCPClient."""
     triage_calls = [
         ("get_ticket_details", {"ticket_id": "TCK-1001"}),
         ("search_tickets", {"query": "billing", "channel": "web"}),
+        ("count_tickets", {"status": "open", "include_breakdown": True}),
         ("get_assigned_tickets", {"unassigned_only": False}),
         ("get_ticket_summary", {"days": 30}),
         ("create_ticket", {"title": "New issue", "description": "Details of the issue"}),

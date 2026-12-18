@@ -2,7 +2,7 @@
 
 import math
 import re
-from typing import TYPE_CHECKING, Annotated, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import (
     AfterValidator,
@@ -189,6 +189,7 @@ class WorkflowResult(_PlanningModel):
     aggregated_outcome: _AggregatedOutcomeField = None
     last_task_result: _TaskResultField = None
     interrupt_payload: dict[str, object] | None = None
+    structured_result: dict[str, Any] | None = None
 
     @field_validator("dag_execution")
     @classmethod

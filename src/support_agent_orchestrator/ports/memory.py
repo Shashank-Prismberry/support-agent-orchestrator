@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -89,6 +89,7 @@ class SessionMemoryRepository(Protocol):
         content: str,
         lease_owner: str | None = None,
         ticket_id: UUID | None = None,
+        metadata_json: dict[str, Any] | None = None,
     ) -> None: ...
 
     async def mark_running(
