@@ -257,12 +257,15 @@ class SpecialistNode:
 
             result: object | None = None
             provider_failed = False
+            rate_limited = False
             try:
                 result = await self._generator.generate(request)
-            except Exception:
+            except Exception as exc:
                 provider_failed = True
+                rate_limited = "RateLimitError" in f"{type(exc).__name__} {exc}"
             if provider_failed:
-                raise SpecialistExecutionError("The specialist generator failed")
+                suffix = " (RateLimitError)" if rate_limited else ""
+                raise SpecialistExecutionError(f"The specialist generator failed{suffix}")
 
             structured_decision = _parse_structured_tool_decision(result)
             if structured_decision is None and isinstance(result, str):

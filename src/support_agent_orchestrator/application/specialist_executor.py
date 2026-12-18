@@ -52,6 +52,7 @@ from support_agent_orchestrator.ports.routing import RoutingMessage
 logger = logging.getLogger(__name__)
 
 PROVIDER_FAILURE_CODE: Final[SafeErrorCode] = "PROVIDER_FAILURE"
+RATE_LIMITED_CODE: Final[SafeErrorCode] = "RATE_LIMITED"
 INVALID_OUTPUT_CODE: Final[SafeErrorCode] = "INVALID_OUTPUT"
 INVALID_REQUEST_CODE: Final[SafeErrorCode] = "INVALID_REQUEST"
 INTERNAL_FAILURE_CODE: Final[SafeErrorCode] = "INTERNAL_FAILURE"
@@ -1377,9 +1378,17 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 raw_output = await generator.generate(generation_request)
             except asyncio.CancelledError:
                 raise
-            except (SpecialistExecutionError, TimeoutError, ConnectionError, OSError, RuntimeError):
+            except (SpecialistExecutionError, TimeoutError, ConnectionError, OSError, RuntimeError) as exc:
                 if last_validation_result is not None:
                     return last_validation_result
+                if "RateLimitError" in f"{type(exc).__name__} {exc}":
+                    return TaskResult(
+                        task_id=request.task_id,
+                        status="failed",
+                        summary=format_safe_error_message(RATE_LIMITED_CODE),
+                        safe_error_code=RATE_LIMITED_CODE,
+                        evidence=(),
+                    )
                 return TaskResult(
                     task_id=request.task_id,
                     status="failed",

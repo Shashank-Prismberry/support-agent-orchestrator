@@ -52,6 +52,7 @@ from support_agent_orchestrator.application.specialists import (
     SpecialistExecutionError,
     format_safe_error_message,
 )
+from support_agent_orchestrator.application.supervisor import SupervisorRoutingError
 from support_agent_orchestrator.domain.context import ConversationChannel, TrustedUserContext
 from support_agent_orchestrator.domain.input import create_internal_graph_input
 from support_agent_orchestrator.domain.planning import WorkflowResult
@@ -442,6 +443,16 @@ class RedisChatJobProcessor:
             ValueError,
             TypeError,
         ) as exc:
+            if isinstance(exc, SpecialistExecutionError) and "RateLimitError" in str(exc):
+                logger.warning(
+                    "Chat job (%s) failed due to upstream LLM rate limit (%s); emitting RATE_LIMITED",
+                    job_id,
+                    type(exc).__name__,
+                )
+                return await emit_terminal_error_and_ack(
+                    "RATE_LIMITED",
+                    format_safe_error_message("RATE_LIMITED"),
+                )
             logger.warning(
                 "Chat job (%s) failed permanently (%s); emitting terminal error",
                 job_id,
@@ -455,6 +466,7 @@ class RedisChatJobProcessor:
             RequestAnalyzerProviderError,
             PlannerProviderError,
             ConversationalResponseError,
+            SupervisorRoutingError,
         ) as exc:
             if "RateLimitError" in str(exc):
                 logger.warning(

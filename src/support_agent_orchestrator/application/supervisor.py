@@ -45,13 +45,16 @@ class Supervisor:
 
         destination: object | None = None
         provider_failed = False
+        rate_limited = False
         try:
             destination = await self._router.route(routing_input)
-        except Exception:
+        except Exception as exc:
             provider_failed = True
+            rate_limited = "RateLimitError" in f"{type(exc).__name__} {exc}"
 
         if provider_failed:
-            raise SupervisorRoutingError("The routing provider failed")
+            suffix = " (RateLimitError)" if rate_limited else ""
+            raise SupervisorRoutingError(f"The routing provider failed{suffix}")
 
         normalized = self._normalize_destination(destination)
         if len(required_specialists) == 1 and required_specialists[0] in _SUPPORTED_DESTINATIONS:

@@ -20,6 +20,7 @@ from support_agent_orchestrator.application.session_orchestration import (
     DuplicateExecutionNotReplayableError,
 )
 from support_agent_orchestrator.application.specialists import SpecialistExecutionError
+from support_agent_orchestrator.application.supervisor import SupervisorRoutingError
 from support_agent_orchestrator.application.worker import RedisChatJobProcessor
 from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.domain.redis_jobs import RedisChatEvent, RedisJobPayload
@@ -436,6 +437,49 @@ async def test_worker_transient_planner_provider_error_remains_retryable_in_pel(
 
     with pytest.raises(PlannerProviderError):
         await processor.process_entry("6-0", fields)
+    assert transport.acked == []
+    assert await transport.has_terminal_result(job_id) is False
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        SupervisorRoutingError("The routing provider failed (RateLimitError)"),
+        SpecialistExecutionError("The specialist generator failed (RateLimitError)"),
+    ],
+)
+async def test_worker_rate_limit_errors_emit_rate_limited_and_ack(exc: Exception) -> None:
+    transport = _FakeRedisTransport()
+    orch = _StubSessionOrchestrator([exc])
+    processor = RedisChatJobProcessor(
+        transport=transport,
+        session_orchestrator=orch,  # type: ignore[arg-type]
+        max_delivery_attempts=3,
+    )
+    job_id, fields = _sample_job_fields("customer")
+    transport.delivery_counts["7-0"] = 1
+
+    await processor.process_entry("7-0", fields)
+    assert transport.acked == [("stream:chat_jobs", "orchestrator_workers", "7-0")]
+    assert await transport.has_terminal_result(job_id) is True
+    events = transport.events[job_id]
+    assert [e.type for e in events] == ["status", "error"]
+    assert events[-1].data["code"] == "RATE_LIMITED"
+
+
+async def test_worker_transient_supervisor_error_remains_retryable_in_pel() -> None:
+    transport = _FakeRedisTransport()
+    orch = _StubSessionOrchestrator([SupervisorRoutingError("The routing provider failed")])
+    processor = RedisChatJobProcessor(
+        transport=transport,
+        session_orchestrator=orch,  # type: ignore[arg-type]
+        max_delivery_attempts=3,
+    )
+    job_id, fields = _sample_job_fields("customer")
+    transport.delivery_counts["8-0"] = 1
+
+    with pytest.raises(SupervisorRoutingError):
+        await processor.process_entry("8-0", fields)
     assert transport.acked == []
     assert await transport.has_terminal_result(job_id) is False
 
