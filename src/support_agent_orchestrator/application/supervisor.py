@@ -35,9 +35,12 @@ class Supervisor:
             if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
             else None
         )
+        intent, required_specialists = _extract_analysis_hints(state.get("analyzed_request"))
         routing_input = _create_routing_input(
             sanitize_messages(state["messages"]),
             active_ticket_id=active_ticket_id,
+            intent=intent,
+            required_specialists=required_specialists,
         )
 
         destination: object | None = None
@@ -50,7 +53,10 @@ class Supervisor:
         if provider_failed:
             raise SupervisorRoutingError("The routing provider failed")
 
-        return {"active_agent": self._normalize_destination(destination)}
+        normalized = self._normalize_destination(destination)
+        if len(required_specialists) == 1 and required_specialists[0] in _SUPPORTED_DESTINATIONS:
+            normalized = required_specialists[0]  # type: ignore[assignment]
+        return {"active_agent": normalized}
 
     @staticmethod
     def _require_trusted_context(state: Mapping[str, object]) -> None:
@@ -68,14 +74,34 @@ class Supervisor:
         return _DEFAULT_DESTINATION
 
 
+def _extract_analysis_hints(analyzed_request: object) -> tuple[str | None, tuple[str, ...]]:
+    """Extract validated intent and specialist hints without identity metadata."""
+    analysis = getattr(analyzed_request, "analysis", None)
+    if analysis is None:
+        return None, ()
+    raw_intent = getattr(analysis, "intent", None)
+    intent = raw_intent.strip() if isinstance(raw_intent, str) and raw_intent.strip() else None
+    raw_specialists = getattr(analysis, "required_specialists", ()) or ()
+    specialists = tuple(
+        dict.fromkeys(
+            s for s in raw_specialists if isinstance(s, str) and s in _SUPPORTED_DESTINATIONS
+        )
+    )
+    return intent, specialists
+
+
 def _create_routing_input(
     messages: list[AnyMessage],
     *,
     active_ticket_id: str | None = None,
+    intent: str | None = None,
+    required_specialists: tuple[str, ...] = (),
 ) -> RoutingInput:
     return RoutingInput(
         messages=tuple(
             RoutingMessage(role=message.type, content=message.content) for message in messages
         ),
         active_ticket_id=active_ticket_id,
+        intent=intent,
+        required_specialists=required_specialists,
     )

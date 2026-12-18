@@ -18,6 +18,8 @@ class RoutingInput:
 
     messages: tuple[RoutingMessage, ...]
     active_ticket_id: str | None = None
+    intent: str | None = None
+    required_specialists: tuple[str, ...] = ()
 
 
 class SupervisorRouter(Protocol):
