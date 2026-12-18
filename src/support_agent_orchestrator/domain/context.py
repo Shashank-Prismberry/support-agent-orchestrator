@@ -8,6 +8,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
+from support_agent_orchestrator.domain.domain_guardrail import OrganizationDomainConfig
+
 ConversationChannel = Literal["customer", "copilot"]
 VALID_KB_TIERS: frozenset[str] = frozenset({"public", "internal_staff", "admin_only"})
 
@@ -41,6 +43,7 @@ class TrustedUserContext(BaseModel):
     role: str
     permissions: tuple[str, ...]
     authorized_kb_tiers: tuple[str, ...]
+    domain_config: OrganizationDomainConfig | None = None
 
     @field_validator("role")
     @classmethod
@@ -138,6 +141,26 @@ class TrustedUserContext(BaseModel):
 
         email = payload.get("email")
         full_name = payload.get("full_name")
+        raw_domain_cfg = payload.get("domain_config")
+        parsed_domain_cfg: OrganizationDomainConfig | None = None
+        if raw_domain_cfg is not None:
+            if not isinstance(raw_domain_cfg, Mapping):
+                raise InvalidTrustedContextPayloadError(
+                    "Job context domain_config must be a mapping when provided"
+                )
+            try:
+                parsed_domain_cfg = OrganizationDomainConfig.model_validate(raw_domain_cfg)
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise InvalidTrustedContextPayloadError(
+                    "Job context domain_config failed schema validation"
+                ) from exc
+            if parsed_domain_cfg.org_id is not None and str(parsed_domain_cfg.org_id) != str(
+                payload["org_id"]
+            ):
+                raise InvalidTrustedContextPayloadError(
+                    "Job context domain_config org_id mismatches authenticated org_id"
+                )
+
         try:
             return cls(
                 id=resolved_uid,  # type: ignore[arg-type]
@@ -148,6 +171,7 @@ class TrustedUserContext(BaseModel):
                 role=payload["role"],  # type: ignore[arg-type]
                 permissions=tuple(perms),  # type: ignore[arg-type]
                 authorized_kb_tiers=tuple(tiers),  # type: ignore[arg-type]
+                domain_config=parsed_domain_cfg,
             )
         except (ValidationError, TypeError, ValueError) as exc:
             raise InvalidTrustedContextPayloadError(

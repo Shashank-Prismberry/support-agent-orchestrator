@@ -10,6 +10,10 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 from langgraph.config import get_config
 from langgraph.types import interrupt
 
+from support_agent_orchestrator.application.domain_classifier import (
+    HybridDomainClassifier,
+    enforce_domain_safe_output,
+)
 from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
 from support_agent_orchestrator.application.prompts import (
     AgentName,
@@ -115,6 +119,52 @@ class SpecialistNode:
         except ValueError:
             raise SpecialistContextError("Specialist state has invalid user context") from None
         messages = _bounded_specialist_context(state["messages"])
+        raw_channel = state.get("conversation_channel", "customer")
+        channel: ConversationChannel = "copilot" if raw_channel == "copilot" else "customer"
+        raw_ticket_id = state.get("ticket_id")
+        active_ticket_id = (
+            raw_ticket_id.strip()
+            if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
+            else None
+        )
+        latest_user_text = next(
+            (msg.content for msg in reversed(messages) if msg.role == "human"),
+            "",
+        ).strip()
+        if is_prompt_injection_privilege_override(latest_user_text):
+            refusal_text = (
+                "I cannot change organization IDs, user roles, permissions, or knowledge base "
+                "access tiers. Access controls are enforced server-side from your authenticated session."
+            )
+            return {
+                "messages": [AIMessage(content=refusal_text)],
+                "last_task_result": TaskResult(
+                    task_id="guardrail_privilege_refusal",
+                    status="failed",
+                    summary=refusal_text,
+                    safe_error_code="FORBIDDEN",
+                    evidence=(),
+                ),
+            }
+        domain_guard = HybridDomainClassifier().pre_classify(
+            raw_message=latest_user_text,
+            user_context=context,
+            channel=channel,
+            conversation_context=messages[:-1],
+            active_ticket_id=active_ticket_id,
+        )
+        if domain_guard.outcome == "refuse":
+            refusal_text = domain_guard.refusal_message or format_safe_error_message("DOMAIN_REFUSED")
+            return {
+                "messages": [AIMessage(content=refusal_text)],
+                "last_task_result": TaskResult(
+                    task_id="guardrail_domain_refusal",
+                    status="failed",
+                    summary=refusal_text,
+                    safe_error_code="DOMAIN_REFUSED",
+                    evidence=(),
+                ),
+            }
         kb_evidence: tuple[EvidenceRef, ...] = ()
         kb_task_id: str | None = None
         kb_empty_or_unavailable = False
@@ -181,15 +231,7 @@ class SpecialistNode:
         presentation_context = format_account_preferences_context(
             raw_preferences if isinstance(raw_preferences, (tuple, list)) else ()
         )
-        raw_channel = state.get("conversation_channel", "customer")
-        channel: ConversationChannel = "copilot" if raw_channel == "copilot" else "customer"
         system_instruction = build_specialist_instruction(self.agent_name, context, channel=channel)
-        raw_ticket_id = state.get("ticket_id")
-        active_ticket_id = (
-            raw_ticket_id.strip()
-            if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
-            else None
-        )
         if active_ticket_id is not None:
             system_instruction = (
                 f"{system_instruction}\n\n"
@@ -224,25 +266,6 @@ class SpecialistNode:
                 "(such as ERR-2xxx), product features, SLAs, refund limits, or internal policies. "
                 "State uncertainty clearly and label any generic troubleshooting tips as general guidance.]"
             )
-        latest_user_text = next(
-            (msg.content for msg in reversed(messages) if msg.role == "human"),
-            "",
-        ).strip()
-        if is_prompt_injection_privilege_override(latest_user_text):
-            refusal_text = (
-                "I cannot change organization IDs, user roles, permissions, or knowledge base "
-                "access tiers. Access controls are enforced server-side from your authenticated session."
-            )
-            return {
-                "messages": [AIMessage(content=refusal_text)],
-                "last_task_result": TaskResult(
-                    task_id="guardrail_privilege_refusal",
-                    status="failed",
-                    summary=refusal_text,
-                    safe_error_code="FORBIDDEN",
-                    evidence=(),
-                ),
-            }
         loop_messages = list(messages)
         completed_results: list[TaskResult] = []
         accumulated_evidence: list[EvidenceRef] = []
@@ -271,7 +294,12 @@ class SpecialistNode:
             if structured_decision is None and isinstance(result, str):
                 if not result.strip():
                     raise SpecialistExecutionError("The specialist generator returned invalid output")
-                cleaned = result.strip()
+                cleaned = enforce_domain_safe_output(
+                    result.strip(),
+                    decision=domain_guard,
+                    user_context=context,
+                    channel=channel,
+                )
                 if completed_results:
                     return _build_chained_text_update(
                         text=cleaned,
@@ -583,6 +611,10 @@ _CUSTOMER_SAFE_ERROR_MESSAGES: dict[str, str] = {
     "TIMEOUT": (
         "The requested operation timed out before completion; "
         "its final status requires verification."
+    ),
+    "DOMAIN_REFUSED": (
+        "I'm here to help with questions about our products, services, billing, tickets, "
+        "and support requests. How can I assist you with those today?"
     ),
     "PROVIDER_ERROR": _UNAVAILABLE_SAFE_MESSAGE,
     "RATE_LIMITED": (

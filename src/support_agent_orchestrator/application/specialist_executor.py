@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Final
 from uuid import UUID
 
+from support_agent_orchestrator.application.domain_classifier import HybridDomainClassifier
 from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
 from support_agent_orchestrator.application.prompts import (
     _RESPONSIBILITIES,
@@ -1298,17 +1299,33 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 evidence=(),
             )
 
+        try:
+            trusted_ctx = validate_internal_user_context(request.user_context)
+        except InvalidInternalGraphInputError:
+            return TaskResult(
+                task_id=request.task_id,
+                status="failed",
+                summary=format_safe_error_message("UNAUTHORIZED"),
+                safe_error_code="UNAUTHORIZED",
+                evidence=(),
+            )
+
+        objective_decision = HybridDomainClassifier().pre_classify(
+            raw_message=request.objective,
+            user_context=trusted_ctx,
+            channel=getattr(request, "conversation_channel", "customer"),
+        )
+        if objective_decision.outcome == "refuse":
+            return TaskResult(
+                task_id=request.task_id,
+                status="failed",
+                summary=objective_decision.refusal_message
+                or format_safe_error_message("DOMAIN_REFUSED"),
+                safe_error_code="DOMAIN_REFUSED",
+                evidence=(),
+            )
+
         if request.specialist == "knowledge" and self._knowledge_service is not None:
-            try:
-                trusted_ctx = validate_internal_user_context(request.user_context)
-            except InvalidInternalGraphInputError:
-                return TaskResult(
-                    task_id=request.task_id,
-                    status="failed",
-                    summary=format_safe_error_message("UNAUTHORIZED"),
-                    safe_error_code="UNAUTHORIZED",
-                    evidence=(),
-                )
             try:
                 kb_result = await self._knowledge_service.retrieve(
                     request.objective,
@@ -1613,6 +1630,29 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 ),
                 True,
             )
+
+        if tool_name == "create_ticket":
+            candidate_ticket_text = " ".join(
+                str(call_arguments.get(field) or "") for field in ("title", "description")
+            ).strip()
+            if candidate_ticket_text:
+                arg_decision = HybridDomainClassifier().pre_classify(
+                    raw_message=candidate_ticket_text,
+                    user_context=request.user_context,  # type: ignore[arg-type]
+                    channel=getattr(request, "conversation_channel", "customer"),
+                )
+                if arg_decision.outcome == "refuse":
+                    return (
+                        TaskResult(
+                            task_id=request.task_id,
+                            status="failed",
+                            summary=arg_decision.refusal_message
+                            or format_safe_error_message("DOMAIN_REFUSED"),
+                            safe_error_code="DOMAIN_REFUSED",
+                            evidence=(),
+                        ),
+                        False,
+                    )
 
         if tool_name == "issue_refund" and is_read_only_refund_inquiry(request.objective):
             return (

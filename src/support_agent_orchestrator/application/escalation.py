@@ -33,6 +33,7 @@ _NON_ESCALATING_ERROR_CODES = frozenset(
         "VALIDATION_ERROR",
         "BAD_REQUEST",
         "REQUIRES_APPROVAL",
+        "DOMAIN_REFUSED",
     }
 )
 
@@ -62,6 +63,7 @@ def should_escalate_workflow(
         "waiting_for_approval",
         "clarification_required",
         "conversational",
+        "domain_refused",
     ):
         return False, None
 

@@ -36,6 +36,7 @@ WorkflowDisposition = Literal[
     "ready",
     "clarification_required",
     "unsupported",
+    "domain_refused",
     "waiting_for_approval",
 ]
 SpecialistName = Literal["triage", "knowledge", "billing"]
@@ -263,7 +264,7 @@ class WorkflowResult(_PlanningModel):
                 raise ValueError("A clarification workflow result cannot contain execution data")
             if self.aggregated_outcome is not None:
                 raise ValueError("A clarification workflow result cannot contain aggregation data")
-        elif self.disposition == "unsupported":
+        elif self.disposition in {"unsupported", "domain_refused"}:
             if self.plan is not None:
                 raise ValueError("An unsupported workflow result cannot contain a plan")
             if self.clarification_question is not None:

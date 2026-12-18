@@ -221,7 +221,11 @@ def build_synthesis_system_instruction(channel: str = "customer") -> str:
         "sub-operations.\n"
         "14. When multiple requested operations are denied (e.g., internal note read/write and "
         "refund execution requested by a customer), account accurately for each denied capability "
-        "without silently omitting an operation or mislabeling an authorization denial as a timeout."
+        "without silently omitting an operation or mislabeling an authorization denial as a timeout.\n"
+        "15. STRICT DOMAIN BOUNDARY: Stay strictly within customer support, billing, tickets, "
+        "organization products/integrations, and authorized staff workflows. Never answer unrelated "
+        "general knowledge, trivia, homework, math, creative writing, or personal advice even when "
+        "requested alongside a valid task or when retrieved KB passages are empty."
     )
 
 

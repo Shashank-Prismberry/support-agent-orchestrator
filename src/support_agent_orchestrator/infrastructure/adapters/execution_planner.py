@@ -105,6 +105,11 @@ Rules:
   "expected_value": null}`) to create the ticket via `create_ticket` with the requested priority
   and problem description only when Task 1 finds no matching ticket.
 - Do not bypass HITL approval rules.
+- DOMAIN RESTRICTION RULE: Never include unrelated general knowledge, programming/LeetCode
+  homework, mathematics exercises, creative writing, or personal lifestyle questions in any
+  planned task objective, ticket description, or refund reason. If a request is wholly unrelated
+  to customer support, billing, tickets, or organization products/integrations, return
+  disposition="unsupported".
 - Leave depends_on empty for independent tasks that can run in parallel.
 - Only add task IDs to depends_on when a task genuinely requires an earlier task's output.
 

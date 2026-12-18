@@ -1,6 +1,7 @@
 """Central LangGraph construction for AGT-1.1."""
 
 import json
+import time
 from collections.abc import Callable, Mapping
 from typing import Any, Literal
 
@@ -12,6 +13,11 @@ from langgraph.types import Command, StateSnapshot, interrupt
 
 from support_agent_orchestrator.application.aggregation import AggregationService
 from support_agent_orchestrator.application.conversational import generate_conversational_response
+from support_agent_orchestrator.application.domain_classifier import (
+    HybridDomainClassifier,
+    emit_domain_guardrail_telemetry,
+    enforce_domain_safe_output,
+)
 from support_agent_orchestrator.application.planning import PlanningResult, PlanningService
 from support_agent_orchestrator.application.request_analysis import (
     AnalyzedRequest,
@@ -33,6 +39,12 @@ from support_agent_orchestrator.application.supervisor import (
 from support_agent_orchestrator.domain.account_memory import AccountPreference
 from support_agent_orchestrator.domain.aggregation import AggregatedExecutionOutcome
 from support_agent_orchestrator.domain.context import ConversationChannel, TrustedUserContext
+from support_agent_orchestrator.domain.domain_guardrail import (
+    DEFAULT_AMBIGUOUS_CLARIFICATION,
+    DEFAULT_CUSTOMER_REFUSAL_MESSAGE,
+    DomainGuardrailDecision,
+    resolve_organization_domain_config,
+)
 from support_agent_orchestrator.domain.execution import (
     DagExecutionState,
     PendingApprovalOperation,
@@ -46,7 +58,7 @@ from support_agent_orchestrator.domain.planning import WorkflowResult
 from support_agent_orchestrator.domain.state import ActiveAgent, AgentState
 from support_agent_orchestrator.ports.agents import AgentResponseGenerator
 from support_agent_orchestrator.ports.aggregation import AggregatorInput, ResultAggregator
-from support_agent_orchestrator.ports.analysis import RequestAnalyzer
+from support_agent_orchestrator.ports.analysis import RequestAnalysisInput, RequestAnalyzer
 from support_agent_orchestrator.ports.planning import PlanningInput
 from support_agent_orchestrator.ports.routing import SupervisorRouter
 
@@ -55,6 +67,7 @@ class _WorkflowState(AgentState):
     """Private graph state for prepared analysis, planning, DAG execution, and aggregation."""
 
     analyzed_request: AnalyzedRequest | None
+    domain_decision: DomainGuardrailDecision | None
     planning_result: PlanningResult | None
     dag_execution_state: DagExecutionState | None
     aggregated_outcome: AggregatedExecutionOutcome | None
@@ -162,6 +175,22 @@ class OrchestrationGraph:
                 last_task_result=result.get("last_task_result"),
             )
 
+        domain_decision = _coerce_domain_decision(result.get("domain_decision"))
+        if domain_decision is not None and domain_decision.outcome == "refuse":
+            return WorkflowResult(
+                state=public_state,
+                disposition="domain_refused",
+                last_task_result=result.get("last_task_result"),
+            )
+        if domain_decision is not None and domain_decision.outcome == "clarify":
+            return WorkflowResult(
+                state=public_state,
+                disposition="clarification_required",
+                clarification_question=domain_decision.clarification_question
+                or DEFAULT_AMBIGUOUS_CLARIFICATION,
+                last_task_result=result.get("last_task_result"),
+            )
+
         analyzed_request = result.get("analyzed_request")
         if not isinstance(analyzed_request, AnalyzedRequest):
             raise ValueError("Workflow did not produce a validated request analysis")
@@ -188,6 +217,7 @@ class OrchestrationGraph:
         return {
             **state,
             "analyzed_request": None,
+            "domain_decision": None,
             "planning_result": None,
             "dag_execution_state": None,
             "aggregated_outcome": None,
@@ -244,6 +274,8 @@ def build_orchestration_graph(
         "conversational_response",
         _conversational_response_node(conversational_generator),
     )
+    graph.add_node("domain_refusal", _domain_refusal_node())
+    graph.add_node("domain_clarification", _domain_clarification_node())
     graph.add_node("supervisor", _async_supervisor(supervisor))
     required = {"triage", "knowledge", "billing"}
     if set(specialists) != required:
@@ -260,6 +292,8 @@ def build_orchestration_graph(
         "request_analyzer",
         _request_analysis_route,
         {
+            "domain_refusal": "domain_refusal",
+            "domain_clarification": "domain_clarification",
             "conversational": "conversational_response",
             "quick": "supervisor",
             "context": "supervisor",
@@ -303,16 +337,88 @@ def build_orchestration_graph(
         graph.add_edge("dag_executor", "aggregator")
     graph.add_edge("aggregator", END)
     graph.add_edge("conversational_response", END)
+    graph.add_edge("domain_refusal", END)
+    graph.add_edge("domain_clarification", END)
     return OrchestrationGraph(
         graph.compile(checkpointer=checkpointer),
         has_checkpointer=has_checkpointer,
     )
 
 
+def _coerce_domain_decision(value: object) -> DomainGuardrailDecision | None:
+    if value is None or isinstance(value, DomainGuardrailDecision):
+        return value
+    if isinstance(value, Mapping):
+        return DomainGuardrailDecision.model_validate_json(json.dumps(dict(value)))
+    return None
+
+
+def _state_with_in_scope_request(state: _WorkflowState) -> _WorkflowState:
+    """Replace the final HumanMessage with the sanitized in-scope segment on MIXED_INTENT."""
+    decision = _coerce_domain_decision(state.get("domain_decision"))
+    if decision is None or decision.outcome != "allow_partial" or not decision.in_scope_request:
+        return state
+    msgs = list(state["messages"])
+    for idx in range(len(msgs) - 1, -1, -1):
+        if isinstance(msgs[idx], HumanMessage):
+            msgs[idx] = HumanMessage(content=decision.in_scope_request, id=msgs[idx].id)
+            break
+    copied = dict(state)
+    copied["messages"] = msgs
+    return copied  # type: ignore[return-value]
+
+
+def _finalize_node_output(
+    output: dict[str, object],
+    *,
+    state: _WorkflowState,
+    rag_called: bool,
+    mcp_called: bool,
+    answer_generation_called: bool,
+) -> dict[str, object]:
+    decision = _coerce_domain_decision(state.get("domain_decision"))
+    user_context = _coerce_user_context(state.get("user_context"))
+    channel: ConversationChannel = (
+        "copilot" if state.get("conversation_channel") == "copilot" else "customer"
+    )
+    if user_context is not None and isinstance(output.get("messages"), list):
+        updated_msgs = list(output["messages"])  # type: ignore[arg-type]
+        if updated_msgs and isinstance(updated_msgs[-1], AIMessage):
+            raw_content = str(updated_msgs[-1].content or "")
+            safe_content = enforce_domain_safe_output(
+                raw_content,
+                decision=decision,
+                user_context=user_context,
+                channel=channel,
+            )
+            if safe_content != raw_content:
+                updated_msgs[-1] = AIMessage(content=safe_content)
+                output = {**output, "messages": updated_msgs}
+
+    if user_context is not None and decision is not None:
+        correlation_id = str(state.get("thread_id") or "direct-graph")
+        emit_domain_guardrail_telemetry(
+            correlation_id=correlation_id,
+            org_id=user_context.org_id,
+            user_role=user_context.role,
+            classification=decision.classification,
+            routing_decision=decision.outcome,
+            classification_latency_ms=0.0,
+            rag_called=rag_called,
+            mcp_called=mcp_called,
+            answer_generation_called=answer_generation_called,
+            refused=(decision.outcome == "refuse"),
+        )
+    return output
+
+
 def _request_analyzer_node(
     service: RequestAnalysisService,
 ) -> Callable[[_WorkflowState], object]:
-    async def analyze(state: _WorkflowState) -> dict[str, AnalyzedRequest]:
+    classifier = HybridDomainClassifier()
+
+    async def analyze(state: _WorkflowState) -> dict[str, object]:
+        t0 = time.perf_counter()
         current_index = next(
             (
                 index
@@ -332,26 +438,143 @@ def _request_analyzer_node(
             if isinstance(raw_ticket_id, str) and raw_ticket_id.strip()
             else None
         )
-        if active_ticket_id is not None:
-            analyzed_request = await service.analyze_with_input(
-                current_request.content,
-                context,
+        user_context = _coerce_user_context(state.get("user_context"))
+        channel: ConversationChannel = (
+            "copilot" if state.get("conversation_channel") == "copilot" else "customer"
+        )
+        correlation_id = str(state.get("thread_id") or "direct-graph")
+
+        pre_decision: DomainGuardrailDecision | None = None
+        domain_summary: str | None = None
+        if user_context is not None:
+            pre_decision = classifier.pre_classify(
+                raw_message=current_request.content,
+                user_context=user_context,
+                channel=channel,
+                conversation_context=context,
                 active_ticket_id=active_ticket_id,
             )
-        else:
-            analyzed_request = await service.analyze_with_input(current_request.content, context)
-        return {"analyzed_request": analyzed_request}
+            if pre_decision.outcome in {"refuse", "clarify"}:
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                emit_domain_guardrail_telemetry(
+                    correlation_id=correlation_id,
+                    org_id=user_context.org_id,
+                    user_role=user_context.role,
+                    classification=pre_decision.classification,
+                    routing_decision=pre_decision.outcome,
+                    classification_latency_ms=latency_ms,
+                    rag_called=False,
+                    mcp_called=False,
+                    answer_generation_called=False,
+                    refused=(pre_decision.outcome == "refuse"),
+                )
+                return {"domain_decision": pre_decision}
+            domain_summary = resolve_organization_domain_config(
+                user_context.org_id,
+                user_context.domain_config,
+            ).to_prompt_summary()
+
+        effective_request = (
+            pre_decision.in_scope_request
+            if (
+                pre_decision is not None
+                and pre_decision.outcome == "allow_partial"
+                and pre_decision.in_scope_request
+            )
+            else current_request.content
+        )
+
+        analyze_kwargs: dict[str, Any] = {}
+        if active_ticket_id is not None:
+            analyze_kwargs["active_ticket_id"] = active_ticket_id
+        if domain_summary is not None:
+            analyze_kwargs["organization_domain_summary"] = domain_summary
+        analyzed_request = await service.analyze_with_input(
+            effective_request,
+            context,
+            **analyze_kwargs,
+        )
+
+        final_decision = pre_decision
+        if user_context is not None and pre_decision is not None:
+            final_decision = classifier.reconcile_post_analysis(
+                pre_decision=pre_decision,
+                analysis=analyzed_request.analysis,
+                user_context=user_context,
+                channel=channel,
+            )
+            if (
+                final_decision.outcome == "allow_partial"
+                and final_decision.in_scope_request
+                and final_decision.in_scope_request != analyzed_request.request.current_request
+            ):
+                analyzed_request = AnalyzedRequest(
+                    analysis=analyzed_request.analysis,
+                    request=RequestAnalysisInput(
+                        current_request=final_decision.in_scope_request,
+                        conversation_context=analyzed_request.request.conversation_context,
+                        active_ticket_id=analyzed_request.request.active_ticket_id,
+                    ),
+                )
+            if final_decision.outcome in {"refuse", "clarify"}:
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                emit_domain_guardrail_telemetry(
+                    correlation_id=correlation_id,
+                    org_id=user_context.org_id,
+                    user_role=user_context.role,
+                    classification=final_decision.classification,
+                    routing_decision=final_decision.outcome,
+                    classification_latency_ms=latency_ms,
+                    rag_called=False,
+                    mcp_called=False,
+                    answer_generation_called=False,
+                    refused=(final_decision.outcome == "refuse"),
+                )
+
+        return {"analyzed_request": analyzed_request, "domain_decision": final_decision}
 
     return analyze
 
 
 async def _request_analysis_route(
     state: _WorkflowState,
-) -> Literal["conversational", "quick", "context", "deep"]:
+) -> Literal["domain_refusal", "domain_clarification", "conversational", "quick", "context", "deep"]:
+    decision = _coerce_domain_decision(state.get("domain_decision"))
+    if decision is not None:
+        if decision.outcome == "refuse":
+            return "domain_refusal"
+        if decision.outcome == "clarify":
+            return "domain_clarification"
     analyzed_request = state.get("analyzed_request")
     if not isinstance(analyzed_request, AnalyzedRequest):
         raise ValueError("Request analysis did not produce a validated result")
     return analyzed_request.analysis.mode
+
+
+def _domain_refusal_node() -> Callable[[_WorkflowState], object]:
+    async def refuse(state: _WorkflowState) -> dict[str, list[AIMessage]]:
+        decision = _coerce_domain_decision(state.get("domain_decision"))
+        msg = (
+            decision.refusal_message
+            if decision is not None and decision.refusal_message
+            else DEFAULT_CUSTOMER_REFUSAL_MESSAGE
+        )
+        return {"messages": [AIMessage(content=msg)]}
+
+    return refuse
+
+
+def _domain_clarification_node() -> Callable[[_WorkflowState], object]:
+    async def clarify(state: _WorkflowState) -> dict[str, list[AIMessage]]:
+        decision = _coerce_domain_decision(state.get("domain_decision"))
+        msg = (
+            decision.clarification_question
+            if decision is not None and decision.clarification_question
+            else DEFAULT_AMBIGUOUS_CLARIFICATION
+        )
+        return {"messages": [AIMessage(content=msg)]}
+
+    return clarify
 
 
 def _conversational_response_node(
@@ -368,10 +591,18 @@ def _conversational_response_node(
         )
         if current_request is None:
             raise ValueError("A current user request is required for a conversational response")
+        decision = _coerce_domain_decision(state.get("domain_decision"))
+        user_context = _coerce_user_context(state.get("user_context"))
+        channel: ConversationChannel = (
+            "copilot" if state.get("conversation_channel") == "copilot" else "customer"
+        )
         response = await generate_conversational_response(
             generator,
             current_request.content,
             account_preferences=state.get("account_preferences", ()),
+            user_context=user_context,
+            channel=channel,
+            domain_decision=decision,
         )
         return {"messages": [response]}
 
@@ -611,11 +842,24 @@ def _aggregator_node(
             aggregated_outcome,
             account_preferences=state.get("account_preferences", ()),
         )
-
-        return {
-            "aggregated_outcome": aggregated_outcome,
-            "messages": [AIMessage(content=response_text)],
-        }
+        used_rag = any(
+            getattr(ev, "source_type", None) == "kb_passage"
+            for ev in getattr(aggregated_outcome, "evidence", ())
+        )
+        used_mcp = any(
+            getattr(ev, "source_type", None) != "kb_passage"
+            for ev in getattr(aggregated_outcome, "evidence", ())
+        )
+        return _finalize_node_output(
+            {
+                "aggregated_outcome": aggregated_outcome,
+                "messages": [AIMessage(content=response_text)],
+            },
+            state=state,
+            rag_called=used_rag,
+            mcp_called=used_mcp,
+            answer_generation_called=True,
+        )
 
     return aggregate
 
@@ -642,7 +886,17 @@ def _node_callable(node: object) -> object:
     if isinstance(node, SpecialistNode):
 
         async def invoke(state: _WorkflowState) -> dict[str, object]:
-            return await node(state)
+            effective_state = _state_with_in_scope_request(state)
+            result = await node(effective_state)
+            if isinstance(result, dict):
+                return _finalize_node_output(
+                    result,
+                    state=state,
+                    rag_called=(node.agent_name == "knowledge"),
+                    mcp_called=(node.agent_name in {"triage", "billing"}),
+                    answer_generation_called=True,
+                )
+            return result
 
         return invoke
     return node
@@ -650,7 +904,7 @@ def _node_callable(node: object) -> object:
 
 def _async_supervisor(supervisor: Supervisor) -> Callable[..., object]:
     async def invoke(state: _WorkflowState) -> dict[str, object]:
-        return await supervisor.aroute(state)
+        return await supervisor.aroute(_state_with_in_scope_request(state))
 
     return invoke
 

@@ -1,6 +1,8 @@
 """Application boundary for safely invoking the request analyzer port."""
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
@@ -26,6 +28,27 @@ class InvalidRequestAnalysisOutputError(RuntimeError):
     """Safe error raised when the analyzer returns an invalid result."""
 
 
+_current_org_domain_summary: ContextVar[str | None] = ContextVar(
+    "current_org_domain_summary",
+    default=None,
+)
+
+
+def get_request_organization_domain_summary() -> str | None:
+    """Return the active request-scoped organization domain summary, if bound."""
+    return _current_org_domain_summary.get()
+
+
+@contextmanager
+def request_organization_domain_summary(summary: str | None) -> Iterator[None]:
+    """Bind a sanitized organization domain summary strictly for the duration of one analyzer call."""
+    token = _current_org_domain_summary.set(summary)
+    try:
+        yield
+    finally:
+        _current_org_domain_summary.reset(token)
+
+
 @dataclass(frozen=True)
 class AnalyzedRequest:
     """Validated analysis paired with the exact sanitized input sent to its analyzer."""
@@ -46,6 +69,7 @@ class RequestAnalysisService:
         conversation_context: Sequence[AnyMessage] = (),
         *,
         active_ticket_id: str | None = None,
+        organization_domain_summary: str | None = None,
     ) -> RequestAnalysis:
         """Analyze sanitized request text without supplying trusted context."""
 
@@ -54,6 +78,7 @@ class RequestAnalysisService:
                 current_request,
                 conversation_context,
                 active_ticket_id=active_ticket_id,
+                organization_domain_summary=organization_domain_summary,
             )
         ).analysis
 
@@ -63,6 +88,7 @@ class RequestAnalysisService:
         conversation_context: Sequence[AnyMessage] = (),
         *,
         active_ticket_id: str | None = None,
+        organization_domain_summary: str | None = None,
     ) -> AnalyzedRequest:
         """Return validated analysis and the exact prepared input sent to the analyzer."""
 
@@ -72,6 +98,12 @@ class RequestAnalysisService:
         normalized_ticket_id = (
             active_ticket_id.strip()
             if isinstance(active_ticket_id, str) and active_ticket_id.strip()
+            else None
+        )
+        normalized_domain_summary = (
+            organization_domain_summary.strip()[:1200]
+            if isinstance(organization_domain_summary, str)
+            and organization_domain_summary.strip()
             else None
         )
         analyzer_input = RequestAnalysisInput(
@@ -84,7 +116,8 @@ class RequestAnalysisService:
         rate_limited = False
         result: object = None
         try:
-            result = await self._analyzer.analyze(analyzer_input)
+            with request_organization_domain_summary(normalized_domain_summary):
+                result = await self._analyzer.analyze(analyzer_input)
         except Exception as exc:
             provider_failed = True
             rate_limited = "RateLimitError" in f"{type(exc).__name__} {exc}"
@@ -111,6 +144,9 @@ class RequestAnalysisService:
                 intent=analysis.intent,
                 requested_outcomes=analysis.requested_outcomes,
                 required_specialists=distinct_specialists,
+                domain_classification=analysis.domain_classification,
+                in_scope_request=analysis.in_scope_request,
+                clarification_question=analysis.clarification_question,
             )
         return AnalyzedRequest(analysis=analysis, request=analyzer_input)
 

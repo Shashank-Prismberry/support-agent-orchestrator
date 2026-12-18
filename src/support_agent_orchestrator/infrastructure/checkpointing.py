@@ -38,6 +38,8 @@ ALLOWED_CHECKPOINT_MSGPACK_MODULES: tuple[tuple[str, str], ...] = (
     ("support_agent_orchestrator.domain.aggregation", "AggregatedExecutionOutcome"),
     ("support_agent_orchestrator.domain.aggregation", "TaskOutcomeSummary"),
     ("support_agent_orchestrator.domain.context", "TrustedUserContext"),
+    ("support_agent_orchestrator.domain.domain_guardrail", "DomainGuardrailDecision"),
+    ("support_agent_orchestrator.domain.domain_guardrail", "OrganizationDomainConfig"),
     ("support_agent_orchestrator.domain.execution", "DagExecutionState"),
     ("support_agent_orchestrator.domain.execution", "EvidenceRef"),
     ("support_agent_orchestrator.domain.execution", "PendingApprovalOperation"),
