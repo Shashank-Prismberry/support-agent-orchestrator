@@ -10,6 +10,7 @@ from pydantic import (
     model_validator,
 )
 
+from support_agent_orchestrator.domain.context import ConversationChannel
 from support_agent_orchestrator.domain.execution import (
     EvidenceRef,
     SafeErrorCode,
@@ -128,6 +129,7 @@ class AggregatedExecutionOutcome(_AggregationModel):
     """Immutable aggregate outcome for completed or terminal DAG execution."""
 
     disposition: ExecutionDisposition
+    conversation_channel: ConversationChannel = "customer"
     task_outcomes: tuple[TaskOutcomeSummary, ...] = Field(default=(), max_length=50)
     evidence: tuple[AggregatedEvidence, ...] = Field(default=(), max_length=100)
     failure_reason: AggregationFailureReason | None = None

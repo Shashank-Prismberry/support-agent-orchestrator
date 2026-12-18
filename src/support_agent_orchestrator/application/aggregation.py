@@ -88,6 +88,7 @@ class AggregationService(ResultAggregator):
 
         return AggregatedExecutionOutcome(
             disposition=disposition,
+            conversation_channel=input_data.conversation_channel,
             task_outcomes=tuple(task_outcomes),
             evidence=sorted_evidence,
             failure_reason=failure_reason,

@@ -492,10 +492,16 @@ class RedisChatJobProcessor:
         for tool_name in _extract_completed_tools(workflow_result):
             await emit("tool_call", {"tool": tool_name, "status": "completed"})
 
+        raw_created_id = _extract_created_ticket_id_from_evidence(workflow_result)
         escalated_ticket_id = await self._maybe_escalate(
             job=job,
             channel=channel,
             workflow_result=workflow_result,
+        )
+        is_direct_creation = (
+            raw_created_id is not None
+            and escalated_ticket_id == raw_created_id
+            and not should_escalate_workflow(workflow_result, conversation_channel=channel)[0]
         )
 
         reply = _extract_reply_text(turn_result=turn_result, workflow_result=workflow_result)
@@ -507,7 +513,13 @@ class RedisChatJobProcessor:
             {
                 "thread_id": str(job.thread_id),
                 "reply": reply,
-                "escalated_ticket_id": escalated_ticket_id,
+                "created_ticket_id": raw_created_id if is_direct_creation else None,
+                "escalated_ticket_id": None if is_direct_creation else escalated_ticket_id,
+                "ticket_action": (
+                    "created"
+                    if is_direct_creation
+                    else ("escalated" if escalated_ticket_id else None)
+                ),
             },
         )
         # Ack ONLY after terminal done event + job:result are durably written & published.

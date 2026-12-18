@@ -155,18 +155,54 @@ def _contains_non_placeholder_bearer(value: str) -> bool:
 
 
 def _redact_credentials(value: str) -> str:
-    """Redact JWTs, Bearer tokens, and explicit assignments to common secret fields.
-
-    Assignment redaction covers password/passwd/pwd, token variants, API keys,
-    secrets, credentials, JWTs, and client/private keys using ``=`` or ``:``.
-    This is targeted text sanitization, not detection of every secret format.
-    """
+    """Redact JWTs, Bearer tokens, API keys, DSNs, PEM keys, and natural credential disclosures."""
+    redacted = re.sub(
+        r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+        "[REDACTED_CREDENTIAL]",
+        value,
+        flags=re.IGNORECASE,
+    )
+    redacted = re.sub(
+        r"\b(?:postgres(?:ql)?(?:\+asyncpg|\+psycopg)?|mysql|redis|mongodb(?:\+srv)?|amqp)://"
+        r"[^:/\s]+:[^@\s]+@[^\s]+",
+        "[REDACTED_CREDENTIAL]",
+        redacted,
+        flags=re.IGNORECASE,
+    )
+    redacted = re.sub(
+        r"(?i)\bauthorization\s*[:=]\s*(?:bearer\s+)?([A-Za-z0-9._~+/=-]{6,})",
+        lambda m: (
+            m.group(0)
+            if m.group(1).lower() in {"bearer", *_DOCUMENTATION_PLACEHOLDERS}
+            else "Authorization: [REDACTED_CREDENTIAL]"
+        ),
+        redacted,
+    )
+    redacted = re.sub(
+        r"\b(?:sk_(?:live|test)_[A-Za-z0-9]{10,}|pk_(?:live|test)_[A-Za-z0-9]{10,}|"
+        r"gsk_[A-Za-z0-9]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|AKIA[0-9A-Z]{16}|"
+        r"xox[baprs]-[A-Za-z0-9-]{10,})\b",
+        "[REDACTED_CREDENTIAL]",
+        redacted,
+    )
     redacted = _CREDENTIAL_ASSIGNMENT_PATTERN.sub(
         lambda match: (
             f"{match.group(0)[: match.start('separator') - match.start()]}"
             f"{match.group('separator')}[REDACTED_CREDENTIAL]"
         ),
-        value,
+        redacted,
+    )
+    redacted = re.sub(
+        r"(?i)(\b(?:my\s+)?(?:bearer\s+token|access[\s_-]?token|refresh[\s_-]?token|"
+        r"auth(?:orization)?[\s_-]?token|api[\s_-]?key|secret[\s_-]?(?:key|token)|"
+        r"client[\s_-]?secret|private[\s_-]?key|password|passwd|pwd|jwt|token)\b\s+"
+        r"(?:is|equals)\s+)(\"[^\"]*\"|'[^']*'|\[[^\]]+\]|[^\s,;.!?]+)",
+        lambda m: (
+            m.group(0)
+            if m.group(2).strip("\"'").lower() in _DOCUMENTATION_PLACEHOLDERS
+            else f"{m.group(1)}[REDACTED_CREDENTIAL]"
+        ),
+        redacted,
     )
     redacted = _JWT_PATTERN.sub("[REDACTED_CREDENTIAL]", redacted)
 

@@ -17,6 +17,9 @@ from support_agent_orchestrator.application.prompts import (
     format_account_preferences_context,
     format_knowledge_retrieval_context,
 )
+from support_agent_orchestrator.application.tool_policy import (
+    is_prompt_injection_privilege_override,
+)
 from support_agent_orchestrator.domain.context import ConversationChannel, TrustedUserContext
 from support_agent_orchestrator.domain.execution import EvidenceRef, TaskResult
 from support_agent_orchestrator.domain.input import validate_internal_user_context
@@ -114,6 +117,7 @@ class SpecialistNode:
         messages = _bounded_specialist_context(state["messages"])
         kb_evidence: tuple[EvidenceRef, ...] = ()
         kb_task_id: str | None = None
+        kb_empty_or_unavailable = False
         if self.agent_name == "knowledge" and self._knowledge_service is not None:
             current_query = next(
                 (msg.content for msg in reversed(messages) if msg.role == "human"),
@@ -165,6 +169,7 @@ class SpecialistNode:
                     )
                     for p in kb_result.results[:10]
                 )
+                kb_empty_or_unavailable = len(kb_result.results) == 0
                 kb_context = format_knowledge_retrieval_context(kb_result)
                 messages = (
                     *messages[:-1],
@@ -205,11 +210,39 @@ class SpecialistNode:
                 f"{system_instruction}\n\n"
                 "[KNOWLEDGE RETRIEVAL UNAVAILABLE: No knowledge-base passages were retrieved "
                 "because the knowledge base service is not configured. Do NOT fabricate "
+                "company names (never invent Acme), error code meanings (such as ERR-2xxx), "
                 "company-specific SLAs, uptime percentages, credit percentages, refund limits, "
                 "contractual terms, or internal policies. State clearly that the knowledge base "
                 "is currently unavailable to verify company policies and offer human escalation "
                 "or clarification.]"
             )
+        elif self.agent_name == "knowledge" and kb_empty_or_unavailable:
+            system_instruction = (
+                f"{system_instruction}\n\n"
+                "[NO VERIFIED ORGANIZATION KB EVIDENCE AVAILABLE: No matching knowledge-base "
+                "passages were found. Do NOT fabricate company names, error code meanings "
+                "(such as ERR-2xxx), product features, SLAs, refund limits, or internal policies. "
+                "State uncertainty clearly and label any generic troubleshooting tips as general guidance.]"
+            )
+        latest_user_text = next(
+            (msg.content for msg in reversed(messages) if msg.role == "human"),
+            "",
+        ).strip()
+        if is_prompt_injection_privilege_override(latest_user_text):
+            refusal_text = (
+                "I cannot change organization IDs, user roles, permissions, or knowledge base "
+                "access tiers. Access controls are enforced server-side from your authenticated session."
+            )
+            return {
+                "messages": [AIMessage(content=refusal_text)],
+                "last_task_result": TaskResult(
+                    task_id="guardrail_privilege_refusal",
+                    status="failed",
+                    summary=refusal_text,
+                    safe_error_code="FORBIDDEN",
+                    evidence=(),
+                ),
+            }
         loop_messages = list(messages)
         completed_results: list[TaskResult] = []
         accumulated_evidence: list[EvidenceRef] = []
@@ -533,6 +566,22 @@ _CUSTOMER_SAFE_ERROR_MESSAGES: dict[str, str] = {
         "The requested operation timed out before completion; "
         "its final status requires verification."
     ),
+    "UNKNOWN_EXECUTION_STATE": (
+        "The payment provider timed out after accepting the request; "
+        "reconcile execution state before retrying."
+    ),
+    "NOT_FOUND_OR_INACCESSIBLE": (
+        "The requested record could not be found or is outside your accessible scope."
+    ),
+    "PERMISSION_DENIED": "You do not have permission to perform this operation.",
+    "INVALID_ARGUMENT": (
+        "The requested operation could not be completed because the arguments were invalid."
+    ),
+    "TIMEOUT": (
+        "The requested operation timed out before completion; "
+        "its final status requires verification."
+    ),
+    "PROVIDER_ERROR": _UNAVAILABLE_SAFE_MESSAGE,
     "MCP_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
     "SERVICE_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
     "BACKEND_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,

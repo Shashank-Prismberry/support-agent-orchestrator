@@ -21,6 +21,7 @@ from support_agent_orchestrator.application.specialists import (
     SpecialistExecutionError,
     format_safe_error_message,
 )
+from support_agent_orchestrator.application.tool_policy import is_read_only_refund_inquiry
 from support_agent_orchestrator.domain.approval import PendingRefundApproval
 from support_agent_orchestrator.domain.context import TrustedUserContext
 from support_agent_orchestrator.domain.execution import (
@@ -417,16 +418,24 @@ def _build_mcp_evidence(tool_name: str, data: Any) -> tuple[EvidenceRef, ...]:
     """Build EvidenceRef items strictly from actual MCP tool output."""
     if tool_name == "get_internal_notes" and isinstance(data, list):
         refs: list[EvidenceRef] = []
-        for item in data[:5]:
+        for item in data[:10]:
             if isinstance(item, Mapping):
                 nid = str(item.get("id") or "").strip()
                 tid = str(item.get("ticket_id") or "").strip()
+                note_body = " ".join(
+                    str(item.get("note") or item.get("body") or item.get("content") or "").split()
+                ).strip()
+                author = str(item.get("author_name") or item.get("author_id") or "").strip()
                 if tid or nid:
+                    header = f"Internal note {nid or 'entry'} on ticket {tid or 'unknown'}"
+                    if author:
+                        header += f" by {author}"
+                    summary = f"{header}: {note_body}" if note_body else f"{header}."
                     refs.append(
                         EvidenceRef(
                             source_type="ticket",
                             identifier=tid or nid,
-                            summary=f"Internal note {nid or 'entry'} on ticket {tid or 'unknown'}.",
+                            summary=summary[:500],
                         )
                     )
         return tuple(refs)
@@ -596,7 +605,21 @@ def _format_mcp_success_summary(tool_name: str, data: Any) -> str:
         count = len(data)
         if count == 0:
             return "No internal notes were found for the requested ticket."
-        return f"Retrieved {count} internal note{'s' if count != 1 else ''} for the ticket."
+        entries: list[str] = []
+        for idx, item in enumerate(data[:10], start=1):
+            if isinstance(item, Mapping):
+                note_body = " ".join(
+                    str(item.get("note") or item.get("body") or item.get("content") or "").split()
+                ).strip()
+                author = str(item.get("author_name") or item.get("author_id") or "staff").strip()
+                created_at = str(item.get("created_at") or "").strip()
+                meta = f"{author}, {created_at}" if created_at else author
+                if note_body:
+                    entries.append(f"[{idx}] ({meta}): {note_body[:240]}")
+        prefix = f"Retrieved {count} internal note{'s' if count != 1 else ''} for the ticket"
+        if entries:
+            return f"{prefix}: " + " | ".join(entries)[: max(0, MAX_SUMMARY_OUTPUT_LENGTH - len(prefix) - 4)]
+        return f"{prefix}."
 
     if tool_name == "get_ticket_messages":
         if not isinstance(data, list):
@@ -986,6 +1009,24 @@ _STRUCTURED_OUTPUT_ALLOWLISTS: Final[dict[str, tuple[str, ...]]] = {
         "product_name",
         "created_at",
     ),
+    "get_internal_notes": (
+        "id",
+        "ticket_id",
+        "author_id",
+        "author_name",
+        "note",
+        "body",
+        "created_at",
+        "updated_at",
+    ),
+    "get_ticket_messages": (
+        "id",
+        "ticket_id",
+        "sender_type",
+        "body",
+        "note",
+        "created_at",
+    ),
     "create_ticket": ("id", "ticket_id", "title", "status", "priority", "category"),
     "update_ticket_status": ("id", "ticket_id", "status", "previous_status", "new_status"),
     "search_customers": ("id", "customer_id", "full_name", "email", "phone", "tier", "created_at"),
@@ -1306,6 +1347,14 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 for p in kb_result.results[:10]
             )
             prompt_content = f"{prompt_content}\n\n{format_knowledge_retrieval_context(kb_result)}"
+            if kb_is_empty:
+                prompt_content = (
+                    f"{prompt_content}\n\n"
+                    "[NO MATCHING ORGANIZATION KB PASSAGES FOUND: Do NOT fabricate company names, "
+                    "product error-code meanings (e.g. ERR-2xxx), product features, SLAs, refund "
+                    "limits, or internal procedures. Communicate uncertainty clearly; label any "
+                    "generic troubleshooting tips strictly as general guidance.]"
+                )
         elif request.specialist == "knowledge" and self._knowledge_service is None:
             prompt_content = (
                 f"{prompt_content}\n\n"
@@ -1554,6 +1603,18 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                     evidence=(),
                 ),
                 True,
+            )
+
+        if tool_name == "issue_refund" and is_read_only_refund_inquiry(request.objective):
+            return (
+                TaskResult(
+                    task_id=request.task_id,
+                    status="failed",
+                    summary="Read-only summary, status, or lookup requests cannot execute financial refunds.",
+                    safe_error_code="FORBIDDEN",
+                    evidence=(),
+                ),
+                False,
             )
 
         approval_token = get_request_approval_token()

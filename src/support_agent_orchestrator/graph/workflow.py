@@ -597,10 +597,14 @@ def _aggregator_node(
         if not isinstance(dag_execution_state, DagExecutionState):
             raise ValueError("A valid DAG execution state is required for aggregation")
 
+        channel: ConversationChannel = (
+            "copilot" if state.get("conversation_channel") == "copilot" else "customer"
+        )
         agg_input = AggregatorInput(
             plan=planning_result.plan,
             execution_state=dag_execution_state,
             user_context=_coerce_user_context(state.get("user_context")),
+            conversation_channel=channel,
         )
         aggregated_outcome = await aggregator.aggregate(agg_input)
         response_text = await synthesizer.synthesize(
