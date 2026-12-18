@@ -281,3 +281,4 @@ def test_f05_f10_prompts_and_error_states() -> None:
     assert "reconcile" in format_safe_error_message("UNKNOWN_EXECUTION_STATE").lower()
     assert "expired" in format_safe_error_message("APPROVAL_EXPIRED").lower()
     assert "outside your accessible scope" in format_safe_error_message("NOT_FOUND_OR_INACCESSIBLE").lower()
+    assert "rate-limited" in format_safe_error_message("RATE_LIMITED").lower()

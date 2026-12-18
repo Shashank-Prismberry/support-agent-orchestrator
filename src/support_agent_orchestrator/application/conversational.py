@@ -52,9 +52,10 @@ async def generate_conversational_response(
 
     try:
         result = await generator.generate(request)
-    except Exception:
+    except Exception as exc:
+        suffix = " (RateLimitError)" if "RateLimitError" in f"{type(exc).__name__} {exc}" else ""
         raise ConversationalResponseError(
-            "The conversational response could not be generated"
+            f"The conversational response could not be generated{suffix}"
         ) from None
 
     if not isinstance(result, str) or not result.strip():

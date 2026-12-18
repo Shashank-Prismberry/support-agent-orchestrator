@@ -81,13 +81,16 @@ class RequestAnalysisService:
         )
 
         provider_failed = False
+        rate_limited = False
         result: object = None
         try:
             result = await self._analyzer.analyze(analyzer_input)
-        except Exception:
+        except Exception as exc:
             provider_failed = True
+            rate_limited = "RateLimitError" in f"{type(exc).__name__} {exc}"
         if provider_failed:
-            raise RequestAnalyzerProviderError("The request analyzer failed") from None
+            suffix = " (RateLimitError)" if rate_limited else ""
+            raise RequestAnalyzerProviderError(f"The request analyzer failed{suffix}") from None
 
         try:
             payload = result.model_dump() if isinstance(result, RequestAnalysis) else result

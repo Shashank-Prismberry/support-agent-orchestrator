@@ -92,8 +92,9 @@ class PlanningService:
             raise PlannerStructuredOutputError(
                 "The planning provider returned invalid structured output"
             ) from None
-        except Exception:
-            raise PlannerProviderError("The planning provider failed") from None
+        except Exception as exc:
+            suffix = " (RateLimitError)" if "RateLimitError" in f"{type(exc).__name__} {exc}" else ""
+            raise PlannerProviderError(f"The planning provider failed{suffix}") from None
 
         try:
             validated_proposal = revalidate_plan_proposal(proposal)

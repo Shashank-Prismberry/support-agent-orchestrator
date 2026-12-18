@@ -582,6 +582,10 @@ _CUSTOMER_SAFE_ERROR_MESSAGES: dict[str, str] = {
         "its final status requires verification."
     ),
     "PROVIDER_ERROR": _UNAVAILABLE_SAFE_MESSAGE,
+    "RATE_LIMITED": (
+        "The AI service is temporarily rate-limited or busy. "
+        "Please wait a moment and try your message again."
+    ),
     "MCP_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
     "SERVICE_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,
     "BACKEND_UNAVAILABLE": _UNAVAILABLE_SAFE_MESSAGE,

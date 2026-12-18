@@ -15,6 +15,7 @@ from uuid import UUID, uuid4
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage
 
 from support_agent_orchestrator.application.acceptance import RequestAcceptanceConflictError
+from support_agent_orchestrator.application.conversational import ConversationalResponseError
 from support_agent_orchestrator.application.escalation import (
     EscalationHandoffError,
     EscalationHandoffService,
@@ -36,9 +37,11 @@ from support_agent_orchestrator.application.ingress import (
 )
 from support_agent_orchestrator.application.planning import (
     InvalidPlanProposalError,
+    PlannerProviderError,
     PlannerStructuredOutputError,
     PlanValidationError,
 )
+from support_agent_orchestrator.application.request_analysis import RequestAnalyzerProviderError
 from support_agent_orchestrator.application.session_orchestration import (
     DuplicateExecutionNotReplayableError,
     MissingAssistantResponseError,
@@ -448,6 +451,22 @@ class RedisChatJobProcessor:
                 "INTERNAL_ERROR",
                 format_safe_error_message("INTERNAL_ERROR"),
             )
+        except (
+            RequestAnalyzerProviderError,
+            PlannerProviderError,
+            ConversationalResponseError,
+        ) as exc:
+            if "RateLimitError" in str(exc):
+                logger.warning(
+                    "Chat job (%s) failed due to upstream LLM rate limit (%s); emitting RATE_LIMITED",
+                    job_id,
+                    type(exc).__name__,
+                )
+                return await emit_terminal_error_and_ack(
+                    "RATE_LIMITED",
+                    format_safe_error_message("RATE_LIMITED"),
+                )
+            raise
 
         if turn_result is not None and turn_result.outcome == "in_progress":
             return "in_progress"

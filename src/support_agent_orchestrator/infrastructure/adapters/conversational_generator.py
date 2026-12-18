@@ -86,8 +86,9 @@ class LangChainConversationalGenerator(AgentResponseGenerator):
             raw: Any = await self._structured_model.ainvoke(messages)
         except Exception as exc:
             logger.warning("Conversational LLM call failed (%s)", type(exc).__name__)
+            suffix = f" ({type(exc).__name__})" if "RateLimit" in type(exc).__name__ else ""
             raise ConversationalResponseError(
-                "The conversational response could not be generated"
+                f"The conversational response could not be generated{suffix}"
             ) from None
 
         try:
