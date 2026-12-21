@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from uuid import UUID
 
 import httpx
@@ -151,6 +152,22 @@ class HttpKnowledgeRetriever(KnowledgeRetriever):
                 # Defensive guard: never allow RAG response to widen authorized tiers.
                 continue
             typed_tier: KnowledgeAccessLevel = tier  # type: ignore[assignment]
+            raw_score = item.get("similarity_score")
+            if raw_score is None:
+                score = 0.0
+            else:
+                try:
+                    score = float(raw_score)
+                except (TypeError, ValueError):
+                    raise RAGServiceError(
+                        "INTERNAL_ERROR",
+                        "RAG service returned an invalid similarity_score.",
+                    ) from None
+                if not math.isfinite(score):
+                    raise RAGServiceError(
+                        "INTERNAL_ERROR",
+                        "RAG service returned a non-finite similarity_score.",
+                    )
             passages.append(
                 KnowledgePassage(
                     document_id=UUID(str(item["document_id"])),
@@ -158,7 +175,7 @@ class HttpKnowledgeRetriever(KnowledgeRetriever):
                     title=str(item["title"])[:255],
                     content=str(item["content"]),
                     access_level=typed_tier,
-                    similarity_score=float(item["similarity_score"]),
+                    similarity_score=score,
                 )
             )
         return KnowledgeRetrievalResult(results=tuple(passages))

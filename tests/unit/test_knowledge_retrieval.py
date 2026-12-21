@@ -128,3 +128,60 @@ async def test_retrieval_service_preserves_contract_limit_and_rejects_invalid_co
     with pytest.raises(InvalidKnowledgeScopeError):
         await service.retrieve("query", user_context=object())  # type: ignore[arg-type]
     assert retriever.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_http_knowledge_retriever_guards_null_and_invalid_similarity_scores(
+    trusted_context,
+) -> None:
+    import httpx
+
+    from support_agent_orchestrator.infrastructure.adapters.rag_client import (
+        HttpKnowledgeRetriever,
+        RAGServiceError,
+    )
+
+    scope = KnowledgeAccessScope(
+        org_id=trusted_context.org_id,
+        authorized_kb_tiers=trusted_context.authorized_kb_tiers,
+    )
+    doc_id = str(UUID("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"))
+
+    def _make_client(score_value):
+        def handler(_request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {
+                            "document_id": doc_id,
+                            "chunk_index": 0,
+                            "title": "Sibling Chunk",
+                            "content": "Expanded context",
+                            "access_level": "public",
+                            "similarity_score": score_value,
+                        }
+                    ]
+                },
+            )
+
+        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    async with _make_client(None) as client:
+        retriever = HttpKnowledgeRetriever(
+            base_url="http://rag-service:8002",
+            service_token="tok",
+            http_client=client,
+        )
+        res = await retriever.retrieve("query", scope=scope)
+        assert len(res.results) == 1
+        assert res.results[0].similarity_score == 0.0
+
+    async with _make_client("not-a-number") as client:
+        retriever = HttpKnowledgeRetriever(
+            base_url="http://rag-service:8002",
+            service_token="tok",
+            http_client=client,
+        )
+        with pytest.raises(RAGServiceError):
+            await retriever.retrieve("query", scope=scope)
