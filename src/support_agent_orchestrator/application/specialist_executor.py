@@ -13,6 +13,7 @@ from uuid import UUID
 
 from support_agent_orchestrator.application.domain_classifier import HybridDomainClassifier
 from support_agent_orchestrator.application.knowledge import KnowledgeRetrievalService
+from support_agent_orchestrator.application.pagination_router import build_ticket_list_ui_result
 from support_agent_orchestrator.application.prompts import (
     _RESPONSIBILITIES,
     build_specialist_instruction,
@@ -1967,6 +1968,15 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
         structured_outputs = _extract_mcp_structured_outputs(tool_name, data)
         is_empty_result = _is_empty_mcp_result(tool_name, data, structured_outputs)
         summary = _format_mcp_success_summary(tool_name, data)
+        ui_result: dict[str, Any] | None = None
+        if tool_name in {"search_tickets", "get_assigned_tickets"} and isinstance(data, Mapping):
+            ui_result = build_ticket_list_ui_result(
+                tool_name=tool_name,
+                data=data,
+                call_arguments=call_arguments,
+                user_context=trusted_context,
+                fast_path=False,
+            )
         return (
             TaskResult(
                 task_id=request.task_id,
@@ -1975,6 +1985,7 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                 evidence=evidence,
                 structured_outputs=structured_outputs,
                 is_empty_result=is_empty_result,
+                ui_result=ui_result,
             ),
             False,
         )

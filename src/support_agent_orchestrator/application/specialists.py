@@ -714,6 +714,11 @@ def _build_chained_text_update(
         final_content = f"{final_content}\n\nVerified references: {references}"
 
     last_result = completed_results[-1]
+    preserved_ui_result = (
+        last_result.ui_result
+        if last_result.ui_result is not None and all(res.ui_result is not None for res in completed_results)
+        else None
+    )
     merged_result = TaskResult(
         task_id=last_result.task_id,
         status="succeeded",
@@ -721,6 +726,7 @@ def _build_chained_text_update(
         evidence=unique_evidence,
         structured_outputs=last_result.structured_outputs,
         is_empty_result=last_result.is_empty_result,
+        ui_result=preserved_ui_result,
     )
     return {
         **approval_update,
@@ -739,6 +745,11 @@ def _build_chained_tool_summary_update(
     summaries = [res.summary.strip() for res in completed_results if res.summary.strip()]
     combined_summary = "\n".join(summaries) if summaries else "The requested operations completed successfully."
     last_result = completed_results[-1]
+    preserved_ui_result = (
+        last_result.ui_result
+        if last_result.ui_result is not None and all(res.ui_result is not None for res in completed_results)
+        else None
+    )
     merged_result = TaskResult(
         task_id=last_result.task_id,
         status="succeeded",
@@ -746,6 +757,7 @@ def _build_chained_tool_summary_update(
         evidence=unique_evidence,
         structured_outputs=last_result.structured_outputs,
         is_empty_result=last_result.is_empty_result,
+        ui_result=preserved_ui_result,
     )
     return {
         **approval_update,

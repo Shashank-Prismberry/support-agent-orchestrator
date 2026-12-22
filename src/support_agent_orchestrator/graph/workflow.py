@@ -174,6 +174,18 @@ class OrchestrationGraph:
             )
         planning_result = _coerce_planning_result(result.get("planning_result"))
         if isinstance(planning_result, PlanningResult):
+            structured_result: dict[str, Any] | None = None
+            if (
+                planning_result.disposition == "ready"
+                and isinstance(coerced_dag, DagExecutionState)
+                and len(coerced_dag.task_results) == 1
+            ):
+                only_res = next(iter(coerced_dag.task_results.values()))
+                if (
+                    getattr(only_res, "status", None) == "succeeded"
+                    and isinstance(getattr(only_res, "ui_result", None), Mapping)
+                ):
+                    structured_result = dict(only_res.ui_result)
             return WorkflowResult(
                 state=public_state,
                 disposition=planning_result.disposition,
@@ -182,6 +194,7 @@ class OrchestrationGraph:
                 dag_execution=coerced_dag,
                 aggregated_outcome=result.get("aggregated_outcome"),
                 last_task_result=result.get("last_task_result"),
+                structured_result=structured_result,
             )
 
         domain_decision = _coerce_domain_decision(result.get("domain_decision"))
@@ -205,12 +218,27 @@ class OrchestrationGraph:
             raise ValueError("Workflow did not produce a validated request analysis")
         if analyzed_request.analysis.mode == "deep":
             raise ValueError("Deep request did not produce a planning result")
+        last_task_result = result.get("last_task_result")
+        quick_structured_result: dict[str, Any] | None = None
+        last_status = (
+            last_task_result.get("status")
+            if isinstance(last_task_result, Mapping)
+            else getattr(last_task_result, "status", None)
+        )
+        last_ui = (
+            last_task_result.get("ui_result")
+            if isinstance(last_task_result, Mapping)
+            else getattr(last_task_result, "ui_result", None)
+        )
+        if last_status == "succeeded" and isinstance(last_ui, Mapping):
+            quick_structured_result = dict(last_ui)
         return WorkflowResult(
             state=public_state,
             disposition=analyzed_request.analysis.mode,
             dag_execution=result.get("dag_execution_state"),
             aggregated_outcome=result.get("aggregated_outcome"),
-            last_task_result=result.get("last_task_result"),
+            last_task_result=last_task_result,
+            structured_result=quick_structured_result,
         )
 
     @staticmethod

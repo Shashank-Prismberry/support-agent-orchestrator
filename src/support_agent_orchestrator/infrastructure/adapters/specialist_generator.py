@@ -392,6 +392,22 @@ class LangChainSpecialistGenerator(AgentResponseGenerator):
                         self._max_parse_retries + 1,
                         type(exc).__name__,
                     )
+                    if type(self._chat_model).__name__ == "ChatGoogleGenerativeAI":
+                        try:
+                            fc_model = self._chat_model.with_structured_output(
+                                _SpecialistDecisionWire,
+                                method="function_calling",
+                            )
+                            raw_fc = await fc_model.ainvoke(
+                                [*messages, HumanMessage(content=_SCHEMA_REPAIR_INSTRUCTION)]
+                            )
+                            return _validate_and_convert_decision(raw_fc)
+                        except (
+                            OutputParserException,
+                            ValidationError,
+                            SpecialistExecutionError,
+                        ):
+                            pass
                     attempt_messages = [*messages, HumanMessage(content=_SCHEMA_REPAIR_INSTRUCTION)]
                     continue
                 logger.warning(

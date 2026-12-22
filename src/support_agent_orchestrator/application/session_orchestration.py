@@ -386,6 +386,16 @@ class SessionOrchestrationService:
                 if isinstance(getattr(workflow_result, "structured_result", None), Mapping)
                 else None
             )
+            if (
+                structured_result is not None
+                and structured_result.get("type") == "ticket_list"
+                and self._pagination_router is not None
+            ):
+                await self._pagination_router.record_external_ticket_list(
+                    scope=scope,
+                    user_context=user_context,
+                    structured_result=structured_result,
+                )
             metadata_payload_norm: dict[str, Any] | None = None
             if structured_result is not None or citations:
                 metadata_payload_norm = {

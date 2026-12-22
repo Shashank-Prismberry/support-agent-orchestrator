@@ -515,3 +515,10 @@ def test_copilot_draft_and_add_ticket_message_prompt_rules() -> None:
     assert "get_ticket_messages" in EXECUTION_PLANNER_SYSTEM_PROMPT
     assert "add_ticket_message" in EXECUTION_PLANNER_SYSTEM_PROMPT
     assert 'use `"body"`, never `"content"`' in SPECIALIST_REASONING_SYSTEM_PROMPT
+
+
+def test_pagination_router_matches_polite_can_you_show_all_my_tickets() -> None:
+    from support_agent_orchestrator.application.pagination_router import _LIST_TICKETS_RE
+
+    assert _LIST_TICKETS_RE.match("can you show me all my tickets")
+    assert _LIST_TICKETS_RE.match("could you please list my open tickets?")

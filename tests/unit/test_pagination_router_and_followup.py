@@ -448,3 +448,51 @@ async def test_session_orchestration_persists_metadata_and_zero_llm_calls() -> N
     assert recorded_metadata[-1] is not None
     assert recorded_metadata[-1]["structured_result"]["type"] == "ticket_list"
     assert len(recorded_metadata[-1]["citations"]) == 10
+
+
+@pytest.mark.asyncio
+async def test_external_triage_ticket_list_records_pagination_state_for_next() -> None:
+    from support_agent_orchestrator.application.pagination_router import (
+        build_ticket_list_ui_result,
+    )
+
+    mcp = _StubMCP()
+    repo = _InMemoryStateRepo()
+    router = ConversationalPaginationRouter(mcp_client=mcp, state_repo=repo)
+    scope = TrustedRequestScope(org_id=ORG_ID, user_id=AGENT_ID, conversation_id="conv-triage-list")
+    ctx = _staff_ctx()
+
+    # Simulate triage calling search_tickets(status="open", page_size=10)
+    page1_res = await mcp.call_tool("search_tickets", {"status": "open", "page_size": 10}, user_context=ctx)
+    ui_result = build_ticket_list_ui_result(
+        tool_name="search_tickets",
+        data=page1_res.data,
+        call_arguments={"status": "open", "page_size": 10},
+        user_context=ctx,
+        fast_path=False,
+    )
+    assert ui_result["type"] == "ticket_list"
+    assert ui_result["applied_filters"] == {"status": "open"}
+    assert ui_result["has_next"] is True
+    assert ui_result["next_cursor"] is not None
+
+    await router.record_external_ticket_list(
+        scope=scope,
+        user_context=ctx,
+        structured_result=ui_result,
+    )
+
+    # Subsequent "next" should paginate the triage-filtered list seamlessly
+    next_out = await router.maybe_handle(
+        scope=scope,
+        user_context=ctx,
+        message_text="next",
+        conversation_channel="copilot",
+    )
+    assert next_out is not None
+    assert next_out.structured_result["type"] == "ticket_list"
+    assert next_out.structured_result["range_start"] == 11
+    assert next_out.structured_result["applied_filters"] == {"status": "open"}
+    assert mcp.calls[-1][1]["cursor"] == ui_result["next_cursor"]
+    assert mcp.calls[-1][1]["status"] == "open"
+

@@ -225,6 +225,7 @@ class TaskResult(_ExecutionModel):
     safe_error_code: SafeErrorCode | None = None
     blocked_by: tuple[TaskId, ...] = Field(default=(), max_length=10)
     pending_approval: PendingApprovalOperation | None = None
+    ui_result: dict[str, Any] | None = None
 
     @field_validator("structured_outputs", mode="before")
     @classmethod

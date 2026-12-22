@@ -92,7 +92,7 @@ _AGG_SUMMARY_RE = re.compile(
     r"(?:\s+(?:from\s+|over\s+|in\s+)?(?:the\s+)?(?:last|past)\s+(?P<days>\d{1,3})\s+days?)?[\s?!.]*$"
 )
 _LIST_TICKETS_RE = re.compile(
-    r"(?i)^(?:please\s+)?(?:(?:show|list|get|find|display|view|fetch|pull\s+up)\s+"
+    r"(?i)^(?:(?:please|can\s+you|could\s+you|would\s+you)\s+(?:please\s+)?)?(?:(?:show|list|get|find|display|view|fetch|pull\s+up)\s+"
     r"(?:me\s+|all\s+|only\s+|my\s+|our\s+|the\s+)?|(?:what\s+are|which\s+are)\s+(?:my\s+|our\s+|the\s+)?)"
     r"(?:(?:first|top|latest|newest|oldest|all|only|my|assigned|unassigned|"
     r"open|in[\s_-]?progress|resolved|closed|low|medium|high[\s-]?priority|high|urgent|critical|"
@@ -153,6 +153,74 @@ def _sanitize_ticket_item(item: Mapping[str, Any], *, include_customer: bool) ->
         if item.get("customer_id"):
             clean["customer_id"] = str(item["customer_id"])
     return clean
+
+
+def build_ticket_list_ui_result(
+    *,
+    tool_name: str,
+    data: Mapping[str, Any],
+    call_arguments: Mapping[str, Any] | None = None,
+    user_context: TrustedUserContext,
+    fast_path: bool = False,
+) -> dict[str, Any]:
+    """Build sanitized `ticket_list` structured UI payload from a ticket-list MCP response."""
+    is_staff = _is_staff_user(user_context)
+    raw_items = list(data.get("items") or [])
+    clean_items = [_sanitize_ticket_item(item, include_customer=is_staff) for item in raw_items]
+    total_count = data.get("total_count")
+    has_next = bool(data.get("has_next"))
+    has_previous = bool(data.get("has_previous"))
+    next_cursor = data.get("next_cursor")
+    previous_cursor = data.get("previous_cursor")
+    returned_count = len(clean_items)
+    args = call_arguments or {}
+    raw_page_size = args.get("page_size") or args.get("limit") or data.get("page_size") or 10
+    try:
+        page_size = max(1, min(50, int(raw_page_size)))
+    except (TypeError, ValueError):
+        page_size = 10
+    sort_order = str(args.get("sort_order") or "created_at_desc")
+    applied_filters: dict[str, Any] = {}
+    for key in (
+        "query",
+        "status",
+        "priority",
+        "category",
+        "channel",
+        "customer_id",
+        "assigned_to_me",
+        "assigned_agent_id",
+        "unassigned_only",
+    ):
+        val = args.get(key)
+        if val is not None and val is not False and val != "":
+            applied_filters[key] = val
+    if tool_name == "get_assigned_tickets" and not applied_filters.get("assigned_to_me"):
+        applied_filters["assigned_to_me"] = True
+
+    range_start = 1 if returned_count > 0 else 0
+    range_end = returned_count
+    citations = _build_ticket_citations(clean_items)
+    return {
+        "type": "ticket_list",
+        "resource_type": "tickets",
+        "tool_name": tool_name,
+        "items": clean_items,
+        "total_count": total_count,
+        "page_size": page_size,
+        "returned_count": returned_count,
+        "range_start": range_start,
+        "range_end": range_end,
+        "has_next": has_next,
+        "has_previous": has_previous,
+        "next_cursor": next_cursor,
+        "previous_cursor": previous_cursor,
+        "applied_filters": applied_filters,
+        "sort_order": sort_order,
+        "is_staff_view": is_staff,
+        "citations": citations,
+        "fast_path": fast_path,
+    }
 
 
 def _build_ticket_citations(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -854,6 +922,44 @@ class ConversationalPaginationRouter:
             structured_result=structured_result,
             citations=citations,
         )
+
+    async def record_external_ticket_list(
+        self,
+        *,
+        scope: TrustedRequestScope,
+        user_context: TrustedUserContext,
+        structured_result: Mapping[str, Any],
+    ) -> None:
+        """Persist pagination state when the LLM workflow returns a `ticket_list` payload."""
+        if self._state_repo is None or structured_result.get("type") != "ticket_list":
+            return
+        raw_items = structured_result.get("items")
+        items = [dict(item) for item in raw_items if isinstance(item, Mapping)] if isinstance(raw_items, Sequence) else []
+        raw_filters = structured_result.get("applied_filters")
+        applied_filters = dict(raw_filters) if isinstance(raw_filters, Mapping) else {}
+        tool_name = str(structured_result.get("tool_name") or "search_tickets")
+        page_size = int(structured_result.get("page_size") or self._default_page_size)
+        returned_count = int(structured_result.get("returned_count") or len(items))
+        range_start = int(structured_result.get("range_start") or (1 if returned_count > 0 else 0))
+        range_end = int(structured_result.get("range_end") or returned_count)
+        new_state = ConversationPaginationState(
+            resource_type="tickets",
+            tool_name=tool_name,
+            scope_hash=compute_caller_ticket_scope_hash(user_context),
+            applied_filters=applied_filters,
+            sort_order=str(structured_result.get("sort_order") or "created_at_desc"),
+            page_size=page_size,
+            total_count=structured_result.get("total_count"),
+            returned_count=returned_count,
+            range_start=range_start,
+            range_end=range_end,
+            has_next=bool(structured_result.get("has_next")),
+            has_previous=bool(structured_result.get("has_previous")),
+            next_cursor=structured_result.get("next_cursor"),
+            previous_cursor=structured_result.get("previous_cursor"),
+            displayed_items=items,
+        )
+        await self._state_repo.upsert_state(scope, new_state)
 
     async def _handle_count(
         self,
