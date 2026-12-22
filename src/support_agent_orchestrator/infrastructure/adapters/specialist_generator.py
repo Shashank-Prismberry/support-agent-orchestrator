@@ -103,7 +103,14 @@ SPECIALIST RESPONSIBILITIES & PERMITTED TOOLS:
   Use `get_customer_profile` to look up a customer's profile (`customer_id` required for staff;
   optional self-lookup for end customers).
   Use `create_ticket` ONLY when the user explicitly requests a new support ticket or human
-  escalation AND no ticket for this issue already exists in the conversation history.
+  escalation AND no ticket for this issue already exists in the conversation history, OR when
+  handling a customer refund request after `knowledge` + `billing` checks where eligibility is
+  confirmed or ambiguous/requires agent verification (never take the user's word for granted).
+  If the retrieved policy + verified invoice clearly show the request is NOT eligible (e.g.,
+  non-refundable item, past the policy time limit, zero remaining balance, or excluded renewal),
+  set `decision = "respond"` and explain why without calling `create_ticket`. Otherwise, if no
+  open refund ticket exists for that invoice (`search_tickets`), call `create_ticket`
+  (`category="billing"`) with the invoice ID, product, amount, and stated reason.
   When calling `create_ticket`, you MUST supply:
   - `title` (min 3 chars) and `description` (min 5 chars)
   - `category` strictly from `["billing", "technical", "account", "general", "product", "security"]`
@@ -128,10 +135,16 @@ SPECIALIST RESPONSIBILITIES & PERMITTED TOOLS:
   balance, or refund eligibility are requested. If the user asks about their "latest" invoice
   and no confirmed UUID is available yet, call `list_invoices` instead of asking for an ID or date.
   When the customer or staff agent EXPLICITLY requests executing/issuing a refund (never merely
-  summarizing a refund ticket, checking refund status, or inspecting invoice details) and
-  sufficient details (`invoice_id` UUID, `amount`, and a meaningful `reason` of at least 3 chars)
-  are known (or provided in structured dependency outputs), set `decision = "call_tool"` with
+  summarizing a refund ticket, checking refund status, or inspecting invoice details) AND the
+  caller is authorized to execute refunds (no `REFUND EXECUTION BOUNDARY` restriction in your
+  system instruction) AND prior dependency context does not show the reason is ineligible under
+  the organization's billing policy, and sufficient details (`invoice_id` UUID, `amount`, and a
+  meaningful `reason` of at least 3 chars) are known (or provided in structured dependency
+  outputs), set `decision = "call_tool"` with
   `tool_name = "issue_refund"` — for BOTH amounts <= $100.00 AND amounts > $100.00.
+  If `REFUND EXECUTION BOUNDARY` is present (caller cannot execute refunds directly), NEVER
+  propose `issue_refund`; set `decision = "respond"` explaining that refund requests must be
+  reviewed against the organization's policy via a support ticket.
   If the request is read-only ("summarize refund ticket", "check refund status", "linked invoice
   details"), ONLY use `list_invoices` / `get_invoice_details` and NEVER call `issue_refund`.
   Always supply all required arguments (`invoice_id`, `amount`, `reason`), use the exact

@@ -1,5 +1,6 @@
 """Application boundary for safely invoking the request analyzer port."""
 
+import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -31,6 +32,14 @@ class InvalidRequestAnalysisOutputError(RuntimeError):
 _current_org_domain_summary: ContextVar[str | None] = ContextVar(
     "current_org_domain_summary",
     default=None,
+)
+
+
+_POLICY_KNOWLEDGE_RE = re.compile(
+    r"(?i)(?:"
+    r"\b(?:refund|return|warranty|cancellation|privacy|security|sla|billing)\s+polic(?:y|ies)\b"
+    r"|\b(?:return|returning)\s+(?:a|an|my|the)?\s*product\b"
+    r")"
 )
 
 
@@ -134,14 +143,29 @@ class RequestAnalysisService:
             ) from None
 
         distinct_specialists = tuple(dict.fromkeys(analysis.required_specialists))
-        effective_mode = "deep" if len(distinct_specialists) > 1 else analysis.mode
+        effective_mode = analysis.mode
+        effective_intent = analysis.intent
+        if (
+            effective_mode == "conversational"
+            and analysis.domain_classification
+            not in {"OUT_OF_SCOPE", "AMBIGUOUS", "PROMPT_INJECTION", "GREETING"}
+            and _POLICY_KNOWLEDGE_RE.search(analyzer_input.current_request)
+        ):
+            distinct_specialists = tuple(dict.fromkeys((*distinct_specialists, "knowledge")))
+            effective_mode = "deep" if len(distinct_specialists) > 1 else "quick"
+            if effective_intent == "general_support":
+                effective_intent = "knowledge"
+        elif len(distinct_specialists) > 1:
+            effective_mode = "deep"
+
         if (
             distinct_specialists != analysis.required_specialists
             or effective_mode != analysis.mode
+            or effective_intent != analysis.intent
         ):
             analysis = RequestAnalysis(
                 mode=effective_mode,
-                intent=analysis.intent,
+                intent=effective_intent,
                 requested_outcomes=analysis.requested_outcomes,
                 required_specialists=distinct_specialists,
                 domain_classification=analysis.domain_classification,

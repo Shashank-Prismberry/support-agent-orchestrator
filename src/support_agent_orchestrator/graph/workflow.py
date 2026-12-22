@@ -19,6 +19,10 @@ from support_agent_orchestrator.application.domain_classifier import (
     enforce_domain_safe_output,
 )
 from support_agent_orchestrator.application.planning import PlanningResult, PlanningService
+from support_agent_orchestrator.application.prompts import (
+    reset_request_caller_can_issue_refund,
+    set_request_caller_can_issue_refund,
+)
 from support_agent_orchestrator.application.request_analysis import (
     AnalyzedRequest,
     RequestAnalysisService,
@@ -614,11 +618,20 @@ def _planning_node(service: PlanningService) -> Callable[[_WorkflowState], objec
         analyzed_request = state.get("analyzed_request")
         if not isinstance(analyzed_request, AnalyzedRequest):
             raise ValueError("A prepared request is required for planning")
+        user_context = _coerce_user_context(state.get("user_context"))
+        caller_can_issue_refund: bool | None = None
+        if user_context is not None:
+            perms = set(user_context.permissions)
+            caller_can_issue_refund = "*" in perms or "refund.issue" in perms
         planning_input = PlanningInput(
             analysis=analyzed_request.analysis,
             request=analyzed_request.request,
         )
-        planning_result = await service.plan(planning_input)
+        token = set_request_caller_can_issue_refund(caller_can_issue_refund)
+        try:
+            planning_result = await service.plan(planning_input)
+        finally:
+            reset_request_caller_can_issue_refund(token)
         updates: dict[str, object] = {"planning_result": planning_result}
         if planning_result.disposition == "clarification_required":
             if not planning_result.clarification_question:

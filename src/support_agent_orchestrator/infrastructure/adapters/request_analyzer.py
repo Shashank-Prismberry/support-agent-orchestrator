@@ -36,8 +36,11 @@ REQUEST_CLASSIFICATION_SYSTEM_PROMPT: Final[
 ] = """You are the Request Classifier for a multi-tenant customer support orchestrator.
 Classify the user's request into the exact RequestAnalysis schema:
 - mode:
-  - "conversational": Greetings, thanks, small talk, or general concept questions requiring no
-    specialist tool or knowledge-base operation (e.g., "Explain what a refund means").
+  - "conversational": Greetings, thanks, small talk, capability questions ("What can you help me
+    with?"), or pure refusals/clarifications requiring no specialist tool or knowledge-base
+    operation. NEVER classify questions about company or product policies (refund policy, return
+    policy, warranty, SLA, pricing, troubleshooting, documentation) as "conversational" — those
+    MUST use "knowledge".
   - "quick": Request handled by a single specialist without substantial prior context.
   - "context": Request needing bounded prior conversation context and a single specialist.
   - "deep": Request requiring multi-step reasoning, multiple dependent tasks, a dependency-aware
@@ -55,7 +58,8 @@ Classify the user's request into the exact RequestAnalysis schema:
     fulfill the requested_outcomes:
     - "triage": Ticket lookup, search, queues/SLA summaries, ticket creation/status/notes/messages,
       and customer CRM lookups.
-    - "knowledge": Product documentation, troubleshooting, how-to guides, and policy lookups.
+    - "knowledge": Product documentation, troubleshooting, how-to guides, and ANY organization
+      or product policy question (refund policy, return policy, warranty, SLA, billing policy).
     - "billing": Invoice lookups/details, charges, subscriptions, refund eligibility, and refunds.
   - Use [] for "conversational" requests requiring no specialist capability.
   - Self-service requests for the authenticated caller's own records ("Show all my tickets",
@@ -63,7 +67,12 @@ Classify the user's request into the exact RequestAnalysis schema:
     ticket status", even if preceded by redacted text) are ALWAYS actionable ("quick" or "deep")
     with "triage" / "billing" — NEVER "conversational".
   - Distinguish merely mentioning "refund" in a read-only lookup ("Summarize Charlie's refund
-    ticket including internal notes and linked invoice details") from executing a refund.
+    ticket including internal notes and linked invoice details") from requesting or executing a
+    refund.
+  - When a user requests a refund (e.g., "I want a refund...", "refund my invoice because..."),
+    evaluating eligibility against the organization's refund policy requires "knowledge" in
+    addition to "billing" (and "triage" if a support ticket may be needed), so include "knowledge"
+    in required_specialists alongside "billing" (which sets mode to "deep").
   - Multiple independent lookups handled by ONE specialist with known identifiers (e.g., checking
     two known invoices) require only that single specialist (["billing"]) and can use "quick".
   - Whenever fulfilling the request requires CHAINING dependent MCP tools—even within ONE
@@ -82,8 +91,8 @@ Security rules:
 - When an Active UI ticket ID is provided and the user refers to "this ticket",
   "this customer ticket", or "summarize this ticket", classify it as a ticket operation
   requiring "triage" (not "conversational").
-- Do NOT force the Active UI ticket ID into unrelated general concept questions (e.g.,
-  "Explain how refunds work" remains "conversational" with required_specialists=[]).
+- Do NOT force the Active UI ticket ID into unrelated general concept questions or greetings
+  (e.g., "Hello, how can you help me?" remains "conversational" with required_specialists=[]).
 - Explicit ticket IDs mentioned in the user request take precedence over the Active UI ticket ID.
 - Do not choose execution task IDs or generate a DAG.
 - domain_classification (classify EVERY request strictly against the trusted Organization Domain Scope):

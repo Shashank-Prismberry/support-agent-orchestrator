@@ -51,6 +51,8 @@ class Settings(BaseSettings):
     llm_provider: str = Field(default="groq")
     groq_api_key: SecretStr | None = Field(default=None)
     groq_model: str | None = Field(default=None)
+    gemini_api_key: SecretStr | None = Field(default=None)
+    gemini_model: str | None = Field(default=None)
     llm_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     llm_max_tokens: int | None = Field(default=None, ge=1)
 

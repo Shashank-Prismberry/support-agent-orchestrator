@@ -361,6 +361,12 @@ def extract_pending_refund_approval(arguments: Mapping[str, Any]) -> PendingRefu
         return None
 
 
+def has_refund_issue_permission(user_context: TrustedUserContext) -> bool:
+    """Return True when the trusted caller holds refund.issue or wildcard permission."""
+    perms = set(user_context.permissions)
+    return "*" in perms or "refund.issue" in perms
+
+
 def _check_refund_gate(
     arguments: dict[str, Any],
     *,

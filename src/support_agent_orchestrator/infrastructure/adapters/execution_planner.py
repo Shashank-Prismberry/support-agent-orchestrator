@@ -16,6 +16,7 @@ from support_agent_orchestrator.application.planning import (
     InvalidPlanProposalError,
     PlannerProviderError,
 )
+from support_agent_orchestrator.application.prompts import get_request_caller_can_issue_refund
 from support_agent_orchestrator.domain.planning import (
     ConditionKind,
     ConditionScalar,
@@ -105,6 +106,35 @@ Rules:
   "expected_value": null}`) to create the ticket via `create_ticket` with the requested priority
   and problem description only when Task 1 finds no matching ticket.
 - Do not bypass HITL approval rules.
+- REFUND POLICY & ROLE-AWARE REFUND WORKFLOW:
+  - If `Caller refund execution capability: false` (e.g., an End_Customer requesting a refund):
+    - NEVER plan `issue_refund` or a `billing` refund-execution task.
+    - NEVER return `disposition="clarification_required"` asking which invoice or product the
+      customer means when an invoice/product is already mentioned in conversation context (e.g.
+      "this" after showing an invoice) or can be looked up via `list_invoices`.
+    - Plan Task 1 ("knowledge") to check the organization's refund policy for the customer's
+      stated reason (and product, if known from the request or conversation context).
+    - If target invoice/product details are not yet in the request or conversation context (or
+      need verification), plan a read-only "billing" lookup (`list_invoices` /
+      `get_invoice_details` — NEVER `issue_refund`).
+    - ALWAYS plan a dependent "triage" task (`depends_on` the policy check and any invoice
+      lookup) to evaluate eligibility against the retrieved policy and verified invoice data
+      (never take the user's claim of eligibility for granted):
+      - If the policy + invoice clearly show the request is NOT eligible (e.g., non-refundable
+        category, past the policy time window from the invoice date, already refunded / zero
+        remaining balance, or excluded subscription renewal), decline and explain the exact
+        policy/invoice reason without calling `create_ticket`.
+      - If the request is eligible OR ambiguous / requires human verification (e.g., change of
+        mind within the 14-day window where unused/unactivated status must be confirmed, or
+        damage/duplicate charge needing agent verification), check for an existing open refund
+        ticket (`search_tickets`) and, if none exists, call `create_ticket` (`category="billing"`)
+        with the invoice ID, product, amount, and stated reason for Support Team review.
+  - If `Caller refund execution capability: true` (authorized staff with `refund.issue`):
+    - When policy eligibility for the stated reason has not yet been verified (e.g., change of mind
+      such as "no longer need this"), plan "knowledge" to check the refund policy before planning
+      `issue_refund` (or "triage" if ineligible/escalation is needed).
+    - When authorized staff explicitly instruct issuing a refund for a verified/valid reason and
+      known invoice, "billing" may plan `issue_refund` (which remains subject to the HITL gate).
 - DOMAIN RESTRICTION RULE: Never include unrelated general knowledge, programming/LeetCode
   homework, mathematics exercises, creative writing, or personal lifestyle questions in any
   planned task objective, ticket description, or refund reason. If a request is wholly unrelated
@@ -182,6 +212,16 @@ _INT_PATTERN = re.compile(r"[+-]?\d+")
 _FLOAT_PATTERN = re.compile(r"[+-]?(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?")
 
 
+def _normalize_wire_null(value: str | None) -> str | None:
+    """Normalize stringified null/none/blank wire values from function-calling models to None."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped or stripped.lower() in {"null", "none"}:
+        return None
+    return value
+
+
 def _coerce_wire_expected_value(
     kind: ConditionKind,
     raw_value: str | None,
@@ -243,6 +283,21 @@ def _format_planning_prompt(planning_input: PlanningInput) -> str:
         *(f"- {o}" for o in planning_input.analysis.requested_outcomes),
         "",
     ]
+    caller_can_issue_refund = get_request_caller_can_issue_refund()
+    if caller_can_issue_refund is False:
+        parts.append(
+            "Caller refund execution capability: false (end customer / caller cannot execute "
+            "issue_refund; do NOT plan issue_refund — check the organization's refund policy via "
+            "knowledge and, if eligible or human review is needed, plan triage ticket creation "
+            "instead)."
+        )
+        parts.append("")
+    elif caller_can_issue_refund is True:
+        parts.append(
+            "Caller refund execution capability: true (authorized staff; check refund policy via "
+            "knowledge when eligibility is unverified before planning issue_refund)."
+        )
+        parts.append("")
     if planning_input.request.active_ticket_id:
         parts.append(
             f"Active UI ticket ID (untrusted resource reference, not authorization): "
@@ -262,7 +317,7 @@ def _format_planning_prompt(planning_input: PlanningInput) -> str:
 
 
 def _build_structured_planner_model(chat_model: BaseChatModel) -> Any:
-    """Bind _PlanProposalWire using strict json_schema for supported Groq OSS models."""
+    """Bind _PlanProposalWire using strict json_schema for Groq OSS and function_calling for Gemini."""
     model_name = getattr(chat_model, "model_name", None)
     if (
         type(chat_model).__name__ == "ChatGroq"
@@ -273,6 +328,12 @@ def _build_structured_planner_model(chat_model: BaseChatModel) -> Any:
             _PlanProposalWire,
             method="json_schema",
             strict=True,
+            include_raw=False,
+        )
+    if type(chat_model).__name__ == "ChatGoogleGenerativeAI":
+        return chat_model.with_structured_output(
+            _PlanProposalWire,
+            method="function_calling",
             include_raw=False,
         )
     return chat_model.with_structured_output(
@@ -333,10 +394,10 @@ def _validate_and_convert_proposal(raw_result: object) -> PlanProposal:
                         {
                             "source_task_id": t.condition.source_task_id,
                             "kind": t.condition.kind,
-                            "field_name": t.condition.field_name,
+                            "field_name": _normalize_wire_null(t.condition.field_name),
                             "expected_value": _coerce_wire_expected_value(
                                 t.condition.kind,
-                                t.condition.expected_value,
+                                _normalize_wire_null(t.condition.expected_value),
                             ),
                         }
                         if t.condition is not None
@@ -345,7 +406,7 @@ def _validate_and_convert_proposal(raw_result: object) -> PlanProposal:
                 }
                 for t in wire.tasks
             ),
-            "clarification_question": wire.clarification_question,
+            "clarification_question": _normalize_wire_null(wire.clarification_question),
         }
         return PlanProposal.model_validate(payload, strict=True)
     except (ValidationError, TypeError, ValueError, AttributeError) as exc:

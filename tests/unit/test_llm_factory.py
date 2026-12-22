@@ -109,3 +109,60 @@ def test_factory_raises_clear_error_on_unsupported_provider(monkeypatch):
     factory = ChatModelFactory(Settings(_env_file=None))
     with pytest.raises(LLMConfigurationError, match="Unsupported LLM_PROVIDER"):
         factory.create_chat_model()
+
+
+def test_factory_constructs_chat_gemini_with_configured_values(monkeypatch):
+    """ChatModelFactory passes model, google_api_key, temperature, and max_output_tokens."""
+    secret_val = "AIza_fake_gemini_key_123"
+    monkeypatch.setenv("DATABASE_URL", BASE_DB_URL)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", secret_val)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+    monkeypatch.setenv("LLM_TEMPERATURE", "0.2")
+    monkeypatch.setenv("LLM_MAX_TOKENS", "2048")
+
+    settings = Settings(_env_file=None)
+    assert secret_val not in repr(settings)
+    assert secret_val not in str(settings)
+    factory = ChatModelFactory(settings)
+
+    mock_model = MagicMock()
+    with patch(
+        "support_agent_orchestrator.infrastructure.adapters.llm.ChatGoogleGenerativeAI",
+        return_value=mock_model,
+    ) as mock_chat_gemini:
+        result = factory.create_chat_model()
+
+    assert result is mock_model
+    mock_chat_gemini.assert_called_once()
+    call_kwargs = mock_chat_gemini.call_args.kwargs
+    assert call_kwargs["model"] == "gemini-2.5-flash"
+    assert call_kwargs["google_api_key"] == secret_val
+    assert call_kwargs["temperature"] == 0.2
+    assert call_kwargs["max_output_tokens"] == 2048
+
+
+def test_factory_raises_clear_error_on_missing_gemini_api_key(monkeypatch):
+    """Missing GEMINI_API_KEY raises LLMConfigurationError."""
+    monkeypatch.setenv("DATABASE_URL", BASE_DB_URL)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-2.5-flash")
+
+    factory = ChatModelFactory(Settings(_env_file=None))
+    with pytest.raises(LLMConfigurationError, match="GEMINI_API_KEY"):
+        factory.create_chat_model()
+
+
+def test_factory_raises_clear_error_on_missing_gemini_model_name(monkeypatch):
+    """Missing GEMINI_MODEL raises LLMConfigurationError without leaking secrets."""
+    secret_val = "AIza_fake_gemini_no_leak"
+    monkeypatch.setenv("DATABASE_URL", BASE_DB_URL)
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    monkeypatch.setenv("GEMINI_API_KEY", secret_val)
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+
+    factory = ChatModelFactory(Settings(_env_file=None))
+    with pytest.raises(LLMConfigurationError, match="GEMINI_MODEL") as exc_info:
+        factory.create_chat_model()
+    assert secret_val not in str(exc_info.value)
