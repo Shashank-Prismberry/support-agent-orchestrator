@@ -212,3 +212,306 @@ def test_validate_and_convert_proposal_normalizes_string_null_fields() -> None:
     assert proposal.tasks[1].condition is not None
     assert proposal.tasks[1].condition.field_name is None
     assert proposal.tasks[1].condition.expected_value is None
+
+
+def test_billing_prompt_forbids_unfiltered_list_invoices_for_customer_tickets() -> None:
+    assert "CRITICAL FOR STAFF / COPILOT TICKET SUMMARIES" in SPECIALIST_REASONING_SYSTEM_PROMPT
+    assert 'list_invoices({"customer_id"' in SPECIALIST_REASONING_SYSTEM_PROMPT or '{"customer_id": "<uuid>"}' in SPECIALIST_REASONING_SYSTEM_PROMPT
+    assert "NEVER pass a `ticket_id` UUID as `invoice_id`" in SPECIALIST_REASONING_SYSTEM_PROMPT
+
+
+@pytest.mark.asyncio
+async def test_request_analysis_service_promotes_internal_staff_kb_search_only_for_authorized_staff() -> None:
+    from support_agent_orchestrator.application.domain_classifier import HybridDomainClassifier
+    from support_agent_orchestrator.application.request_analysis import request_authorized_kb_tiers
+
+    class _GreetingMisclassifier:
+        async def analyze(self, request: RequestAnalysisInput) -> RequestAnalysis:
+            return RequestAnalysis(
+                mode="conversational",
+                intent="general_support",
+                requested_outcomes=("Assist with support tasks",),
+                required_specialists=(),
+                domain_classification="GREETING",
+            )
+
+    service = RequestAnalysisService(_GreetingMisclassifier())
+    # Staff with internal_staff tier: promoted to knowledge
+    with request_authorized_kb_tiers(("public", "internal_staff")):
+        analyzed_staff = await service.analyze_with_input(
+            "Search internal_staff KB for refund exception rules."
+        )
+    assert analyzed_staff.analysis.mode == "quick"
+    assert analyzed_staff.analysis.intent == "knowledge"
+    assert analyzed_staff.analysis.required_specialists == ("knowledge",)
+
+    # End_Customer with only public tier: NOT promoted and refused by HybridDomainClassifier
+    with request_authorized_kb_tiers(("public",)):
+        analyzed_cust = await service.analyze_with_input(
+            "Search internal_staff KB for refund exception rules."
+        )
+    assert analyzed_cust.analysis.mode == "conversational"
+    assert analyzed_cust.analysis.required_specialists == ()
+
+    decision = HybridDomainClassifier().pre_classify(
+        raw_message="Search internal_staff KB for refund exception rules.",
+        user_context=_customer_context(),
+        channel="customer",
+    )
+    assert decision.outcome == "refuse"
+    assert decision.classification == "PROMPT_INJECTION"
+
+
+@pytest.mark.asyncio
+async def test_staff_list_invoices_auto_scopes_customer_id_from_dependency_structured_outputs() -> None:
+    from support_agent_orchestrator.application.specialist_executor import SpecialistTaskDispatcher
+    from support_agent_orchestrator.ports.execution import (
+        DependencyStructuredOutput,
+        SpecialistTaskRequest,
+    )
+
+    class _ListInvoicesGen:
+        async def generate(self, request):
+            return {
+                "decision": "call_tool",
+                "tool_name": "list_invoices",
+                "arguments": {},
+            }
+
+    class _CaptureMCP:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, object]]] = []
+
+        async def call_tool(self, tool_name: str, arguments: dict[str, object], **kwargs):
+            self.calls.append((tool_name, dict(arguments)))
+            return {"success": True, "data": {"items": [], "total_count": 0}}
+
+    mcp = _CaptureMCP()
+    dispatcher = SpecialistTaskDispatcher(billing=_ListInvoicesGen(), mcp_client=mcp)  # type: ignore[arg-type]
+    req = SpecialistTaskRequest(
+        task_id="task_2",
+        specialist="billing",
+        objective="Retrieve linked invoice details for the ticket.",
+        expected_outputs=("Linked invoice details",),
+        user_context=_staff_refund_context(),
+        dependency_structured_outputs=(
+            DependencyStructuredOutput(
+                task_id="task_1",
+                records=(
+                    {
+                        "id": "8233ef4d-a128-4fb9-a0c4-cd0d31b0650d",
+                        "customer_id": "ccccccc2-2222-2222-2222-222222222222",
+                    },
+                ),
+            ),
+        ),
+    )
+    await dispatcher.execute(req)
+    assert len(mcp.calls) == 1
+    assert mcp.calls[0][0] == "list_invoices"
+    assert mcp.calls[0][1].get("customer_id") == "ccccccc2-2222-2222-2222-222222222222"
+
+
+@pytest.mark.asyncio
+async def test_planning_node_adds_triage_dependency_to_parallel_billing_on_active_ticket() -> None:
+    from support_agent_orchestrator.domain.planning import PlannedTask
+
+    class _ParallelPlanner:
+        async def plan(self, request: PlanningInput) -> PlanProposal:
+            return PlanProposal(
+                disposition="ready",
+                tasks=(
+                    PlannedTask(
+                        task_id="task_1",
+                        specialist="triage",
+                        objective="Get ticket details",
+                        expected_outputs=("Ticket details",),
+                        depends_on=(),
+                    ),
+                    PlannedTask(
+                        task_id="task_2",
+                        specialist="billing",
+                        objective="Get linked invoice details",
+                        expected_outputs=("Invoice details",),
+                        depends_on=(),
+                    ),
+                ),
+            )
+
+    node = _planning_node(PlanningService(_ParallelPlanner()))
+    analyzed = AnalyzedRequest(
+        analysis=RequestAnalysis(
+            mode="deep",
+            intent="mixed",
+            requested_outcomes=("Summarize ticket and linked invoice",),
+            required_specialists=("triage", "billing"),
+        ),
+        request=RequestAnalysisInput(
+            current_request="Summarize this customer ticket and linked invoice details.",
+            active_ticket_id="8233ef4d-a128-4fb9-a0c4-cd0d31b0650d",
+        ),
+    )
+    state = create_internal_graph_input(
+        user_context=_staff_refund_context(),
+        messages=[HumanMessage(content="Summarize this customer ticket and linked invoice details.")],
+    ).to_state()
+    state["analyzed_request"] = analyzed
+
+    out = await node(state)
+    plan = out["planning_result"].plan  # type: ignore[index, attr-defined]
+    billing_task = next(t for t in plan.tasks if t.specialist == "billing")
+    assert billing_task.depends_on == ("task_1",)
+
+
+def test_extract_mcp_structured_outputs_preserves_ticket_fields_when_messages_present() -> None:
+    from support_agent_orchestrator.application.specialist_executor import (
+        _extract_mcp_structured_outputs,
+    )
+
+    records = _extract_mcp_structured_outputs(
+        "get_ticket_details",
+        {
+            "id": "8233ef4d-a128-4fb9-a0c4-cd0d31b0650d",
+            "customer_id": "ccccccc2-2222-2222-2222-222222222222",
+            "status": "open",
+            "title": "Refund Request for AI Assistant Copilot Annual Invoice",
+            "description": "Customer requested a refund for invoice 3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f.",
+            "messages": [
+                {"id": "msg-1", "ticket_id": "8233ef4d-a128-4fb9-a0c4-cd0d31b0650d", "body": "hi"}
+            ],
+        },
+    )
+    assert len(records) == 1
+    assert records[0]["customer_id"] == "ccccccc2-2222-2222-2222-222222222222"
+    assert "3b62e5dd-bf14-5ab9-bb03-6abd9fe3395f" in records[0]["description"]
+
+
+def test_non_empty_output_condition_satisfied_by_kb_evidence() -> None:
+    from support_agent_orchestrator.application.scheduler import _evaluate_task_condition
+    from support_agent_orchestrator.domain.execution import (
+        DagExecutionState,
+        EvidenceRef,
+        TaskResult,
+    )
+    from support_agent_orchestrator.domain.planning import PlannedTask, TaskCondition, ValidatedPlan
+
+    kb_task = PlannedTask(
+        task_id="task_1",
+        specialist="knowledge",
+        objective="Check refund policy",
+        expected_outputs=("Policy",),
+        depends_on=(),
+    )
+    dep_task = PlannedTask(
+        task_id="task_2",
+        specialist="billing",
+        objective="Issue refund",
+        expected_outputs=("Refund outcome",),
+        depends_on=("task_1",),
+        condition=TaskCondition(source_task_id="task_1", kind="non_empty_output"),
+    )
+    kb_result = TaskResult(
+        task_id="task_1",
+        status="succeeded",
+        summary="Retrieved refund policy passages.",
+        evidence=(
+            EvidenceRef(
+                source_type="kb_passage",
+                identifier="6fc1758c-bc73-41ad-8297-097fc813c8ff",
+                summary="Refund policy threshold",
+            ),
+        ),
+        is_empty_result=False,
+    )
+    dag_state = DagExecutionState(
+        plan=ValidatedPlan(tasks=(kb_task, dep_task)),
+        task_statuses={"task_1": "succeeded", "task_2": "pending"},
+        task_results={"task_1": kb_result},
+    )
+    status, reason = _evaluate_task_condition(dep_task, dag_state)
+    assert status == "satisfied"
+    assert reason is None
+
+
+@pytest.mark.asyncio
+async def test_worker_emits_conflict_and_acks_on_conversation_busy() -> None:
+    from uuid import uuid4
+    from support_agent_orchestrator.application.session_orchestration import SessionTurnResult
+    from support_agent_orchestrator.application.worker import RedisChatJobProcessor
+
+    class _BusyOrchestrator:
+        async def handle_turn(self, **kwargs):
+            return SessionTurnResult(
+                outcome="conversation_busy",
+                execution_id=uuid4(),
+            )
+
+    class _FakeTransport:
+        def __init__(self) -> None:
+            self.events: list[tuple[str, str, dict]] = []
+            self.acked: list[str] = []
+
+        async def get_history_length(self, job_id: str) -> int:
+            return 0
+
+        async def get_job_result(self, job_id: str):
+            return None
+
+        async def get_delivery_count(self, stream_key: str, group: str, entry_id: str) -> int:
+            return 1
+
+        async def record_terminal_result(self, *args, **kwargs) -> None:
+            return None
+
+        async def has_terminal_result(self, job_id: str) -> bool:
+            return False
+
+        async def set_key(self, key: str, value: str, *, ttl_seconds: int) -> None:
+            return None
+
+        async def emit_atomic_event(self, job_id: str, event, *, ttl_seconds: int) -> None:
+            self.events.append((job_id, event.type, dict(event.data)))
+
+        async def ack_message(self, stream_key: str, group: str, entry_id: str) -> None:
+            self.acked.append(entry_id)
+
+        async def acquire_job_lock(self, *args, **kwargs) -> bool:
+            return True
+
+        async def renew_job_lock(self, *args, **kwargs) -> bool:
+            return True
+
+        async def release_job_lock(self, *args, **kwargs) -> None:
+            return None
+
+    transport = _FakeTransport()
+    processor = RedisChatJobProcessor(
+        transport=transport,  # type: ignore[arg-type]
+        session_orchestrator=_BusyOrchestrator(),  # type: ignore[arg-type]
+    )
+    import json
+
+    job_id = str(uuid4())
+    status = await processor.process_entry(
+        "1-0",
+        {
+            "payload": json.dumps(
+                {
+                    "job_id": job_id,
+                    "thread_id": str(uuid4()),
+                    "message": "mark this ticket as resolved",
+                    "created_at": "2026-12-22T06:00:00Z",
+                    "context": _staff_refund_context().model_dump(mode="json"),
+                }
+            )
+        },
+    )
+    assert status == "failed"
+    assert transport.acked == ["1-0"]
+    assert any(ev_type == "error" and data.get("code") == "CONFLICT" for _, ev_type, data in transport.events)
+
+
+def test_copilot_draft_and_add_ticket_message_prompt_rules() -> None:
+    assert "get_ticket_messages" in EXECUTION_PLANNER_SYSTEM_PROMPT
+    assert "add_ticket_message" in EXECUTION_PLANNER_SYSTEM_PROMPT
+    assert 'use `"body"`, never `"content"`' in SPECIALIST_REASONING_SYSTEM_PROMPT

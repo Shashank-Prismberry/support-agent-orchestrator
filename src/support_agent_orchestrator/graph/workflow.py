@@ -18,7 +18,11 @@ from support_agent_orchestrator.application.domain_classifier import (
     emit_domain_guardrail_telemetry,
     enforce_domain_safe_output,
 )
-from support_agent_orchestrator.application.planning import PlanningResult, PlanningService
+from support_agent_orchestrator.application.planning import (
+    PlanningResult,
+    PlanningService,
+    validate_plan_proposal,
+)
 from support_agent_orchestrator.application.prompts import (
     reset_request_caller_can_issue_refund,
     set_request_caller_can_issue_refund,
@@ -26,6 +30,7 @@ from support_agent_orchestrator.application.prompts import (
 from support_agent_orchestrator.application.request_analysis import (
     AnalyzedRequest,
     RequestAnalysisService,
+    request_authorized_kb_tiers,
 )
 from support_agent_orchestrator.application.response_synthesis import (
     ResponseSynthesisService,
@@ -493,11 +498,14 @@ def _request_analyzer_node(
             analyze_kwargs["active_ticket_id"] = active_ticket_id
         if domain_summary is not None:
             analyze_kwargs["organization_domain_summary"] = domain_summary
-        analyzed_request = await service.analyze_with_input(
-            effective_request,
-            context,
-            **analyze_kwargs,
-        )
+        with request_authorized_kb_tiers(
+            user_context.authorized_kb_tiers if user_context is not None else None
+        ):
+            analyzed_request = await service.analyze_with_input(
+                effective_request,
+                context,
+                **analyze_kwargs,
+            )
 
         final_decision = pre_decision
         if user_context is not None and pre_decision is not None:
@@ -613,6 +621,48 @@ def _conversational_response_node(
     return respond
 
 
+def _ensure_active_ticket_billing_dependency(
+    planning_result: PlanningResult,
+    active_ticket_id: str | None,
+) -> PlanningResult:
+    """Ensure billing tasks on an active ticket depend on the ticket lookup triage task."""
+    if (
+        not active_ticket_id
+        or planning_result.disposition != "ready"
+        or planning_result.plan is None
+    ):
+        return planning_result
+
+    tasks = planning_result.plan.tasks
+    triage_task = next((t for t in tasks if t.specialist == "triage"), None)
+    if triage_task is None:
+        return planning_result
+
+    updated = False
+    new_tasks = []
+    for task in tasks:
+        if (
+            task.specialist == "billing"
+            and not task.depends_on
+            and task.task_id != triage_task.task_id
+            and task.task_id not in triage_task.depends_on
+        ):
+            new_tasks.append(task.model_copy(update={"depends_on": (triage_task.task_id,)}))
+            updated = True
+        else:
+            new_tasks.append(task)
+
+    if not updated:
+        return planning_result
+
+    from support_agent_orchestrator.domain.planning import PlanProposal
+
+    revalidated = validate_plan_proposal(
+        PlanProposal(disposition="ready", tasks=tuple(new_tasks))
+    )
+    return PlanningResult(disposition="ready", plan=revalidated)
+
+
 def _planning_node(service: PlanningService) -> Callable[[_WorkflowState], object]:
     async def plan(state: _WorkflowState) -> dict[str, object]:
         analyzed_request = state.get("analyzed_request")
@@ -632,6 +682,10 @@ def _planning_node(service: PlanningService) -> Callable[[_WorkflowState], objec
             planning_result = await service.plan(planning_input)
         finally:
             reset_request_caller_can_issue_refund(token)
+        planning_result = _ensure_active_ticket_billing_dependency(
+            planning_result,
+            analyzed_request.request.active_ticket_id,
+        )
         updates: dict[str, object] = {"planning_result": planning_result}
         if planning_result.disposition == "clarification_required":
             if not planning_result.clarification_question:

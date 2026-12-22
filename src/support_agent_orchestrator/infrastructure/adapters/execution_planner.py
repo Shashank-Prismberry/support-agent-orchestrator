@@ -71,8 +71,9 @@ Assignment principle:
 - Assign specialists by the required operation and tool, not by topic keywords alone.
   For example: "Find billing tickets" -> "triage";
   "Summarize Charlie's refund ticket including internal notes and linked invoice details" ->
-  Task 1 ("triage": retrieve ticket details & internal notes), Task 2 ("billing": retrieve linked
-  invoice details via `get_invoice_details`/`list_invoices` — read-only, NO `issue_refund`);
+  Task 1 ("triage": retrieve ticket details & internal notes), Task 2 ("billing",
+  `depends_on=["task_1"]`: retrieve linked invoice details via `get_invoice_details`/
+  `list_invoices` — read-only, NO `issue_refund`);
   "Explain the refund policy" -> "knowledge";
   "Issue a refund for invoice INV-999" -> "billing".
 
@@ -153,6 +154,18 @@ ACTIVE UI TICKET CONTEXT:
   ticket ID.
 - Do NOT assume ticket contents are known merely because the ID is present; plan the appropriate
   MCP lookup (`get_ticket_details`, `get_ticket_messages`, `get_internal_notes`, etc.).
+- When the request asks for a ticket summary AND linked invoice/billing details (e.g.,
+  "summarize this ticket and invoice details") without an explicit `invoice_id` in the message,
+  Task 1 ("triage") MUST retrieve the ticket details first, and Task 2 ("billing") MUST have
+  `depends_on=["task_1"]` (with `condition={"source_task_id": "task_1", "kind": "non_empty_output",
+  "field_name": null, "expected_value": null}`) so `billing` receives the ticket's `customer_id`
+  and any linked `invoice_id` from Task 1. NEVER run `billing` in parallel without `depends_on`
+  when the `invoice_id` is unknown.
+- When the request asks to **draft, write, or suggest** a customer reply/response for a ticket
+  (e.g., "mark this ticket as resolved and draft a polite response"), plan a `triage` task to
+  retrieve the ticket's dialogue (`get_ticket_messages`) so the draft reflects the latest
+  customer messages, and **NEVER** plan an `add_ticket_message` task for drafting (Copilot
+  drafts are returned for manual agent review, not auto-posted).
 - Explicit ticket IDs in the user's latest message take precedence over the Active UI ticket ID.
 - Do NOT force the Active UI ticket ID into unrelated general questions.
 - If no Active UI ticket ID is present and no ticket ID is in the request or prior context, ask

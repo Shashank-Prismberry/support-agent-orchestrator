@@ -526,6 +526,20 @@ class RedisChatJobProcessor:
             await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
             return "waiting_for_approval"
 
+        if turn_result is not None and turn_result.outcome == "conversation_busy":
+            await emit(
+                "error",
+                {
+                    "code": "CONFLICT",
+                    "message": (
+                        "This conversation is waiting for a pending approval or active turn. "
+                        "Please approve/reject the pending request or start a new chat."
+                    ),
+                },
+            )
+            await self._transport.ack_message(self._stream_key, self._consumer_group, entry_id)
+            return "failed"
+
         for tool_name in _extract_completed_tools(workflow_result, turn_result=turn_result):
             await emit("tool_call", {"tool": tool_name, "status": "completed"})
 

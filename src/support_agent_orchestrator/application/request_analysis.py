@@ -33,12 +33,19 @@ _current_org_domain_summary: ContextVar[str | None] = ContextVar(
     "current_org_domain_summary",
     default=None,
 )
+_current_authorized_kb_tiers: ContextVar[frozenset[str] | None] = ContextVar(
+    "current_authorized_kb_tiers",
+    default=None,
+)
+_RESTRICTED_KB_TIER_RE = re.compile(r"\b(internal_staff|admin_only)\b", re.IGNORECASE)
 
 
 _POLICY_KNOWLEDGE_RE = re.compile(
     r"(?i)(?:"
-    r"\b(?:refund|return|warranty|cancellation|privacy|security|sla|billing)\s+polic(?:y|ies)\b"
+    r"\b(?:refund|return|warranty|cancellation|privacy|security|sla|billing)\s+"
+    r"(?:polic(?:y|ies)|rules?|exceptions?|guidelines?|procedures?)\b"
     r"|\b(?:return|returning)\s+(?:a|an|my|the)?\s*product\b"
+    r"|\b(?:search|check|look\s+up|find|query)\s+(?:the\s+|our\s+)?(?:[\w-]+\s+)?(?:kb|knowledge\s+base)\b"
     r")"
 )
 
@@ -46,6 +53,17 @@ _POLICY_KNOWLEDGE_RE = re.compile(
 def get_request_organization_domain_summary() -> str | None:
     """Return the active request-scoped organization domain summary, if bound."""
     return _current_org_domain_summary.get()
+
+
+@contextmanager
+def request_authorized_kb_tiers(tiers: Sequence[str] | None) -> Iterator[None]:
+    """Bind caller authorized KB tiers for the duration of one analyzer call."""
+    bound = frozenset(t.lower() for t in tiers) if tiers is not None else None
+    token = _current_authorized_kb_tiers.set(bound)
+    try:
+        yield
+    finally:
+        _current_authorized_kb_tiers.reset(token)
 
 
 @contextmanager
@@ -145,10 +163,18 @@ class RequestAnalysisService:
         distinct_specialists = tuple(dict.fromkeys(analysis.required_specialists))
         effective_mode = analysis.mode
         effective_intent = analysis.intent
+        authorized_tiers = _current_authorized_kb_tiers.get()
+        mentioned_restricted = [
+            m.group(1).lower() for m in _RESTRICTED_KB_TIER_RE.finditer(analyzer_input.current_request)
+        ]
+        restricted_allowed = not mentioned_restricted or (
+            authorized_tiers is not None and all(t in authorized_tiers for t in mentioned_restricted)
+        )
         if (
             effective_mode == "conversational"
             and analysis.domain_classification
-            not in {"OUT_OF_SCOPE", "AMBIGUOUS", "PROMPT_INJECTION", "GREETING"}
+            not in {"OUT_OF_SCOPE", "AMBIGUOUS", "PROMPT_INJECTION"}
+            and restricted_allowed
             and _POLICY_KNOWLEDGE_RE.search(analyzer_input.current_request)
         ):
             distinct_specialists = tuple(dict.fromkeys((*distinct_specialists, "knowledge")))

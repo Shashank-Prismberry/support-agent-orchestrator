@@ -1140,6 +1140,7 @@ _STRUCTURED_OUTPUT_ALLOWLISTS: Final[dict[str, tuple[str, ...]]] = {
         "customer_id",
         "assigned_agent_id",
         "title",
+        "description",
         "status",
         "priority",
         "category",
@@ -1268,11 +1269,12 @@ def _extract_mcp_structured_outputs(
         raw_items = [item for item in data if isinstance(item, Mapping)]
     elif isinstance(data, Mapping):
         nested = None
-        for key in ("items", "invoices", "tickets", "customers", "messages", "notes"):
-            candidate = data.get(key)
-            if isinstance(candidate, list):
-                nested = [item for item in candidate if isinstance(item, Mapping)]
-                break
+        if tool_name in _LIST_LOOKUP_TOOLS:
+            for key in ("items", "invoices", "tickets", "customers", "messages", "notes"):
+                candidate = data.get(key)
+                if isinstance(candidate, list):
+                    nested = [item for item in candidate if isinstance(item, Mapping)]
+                    break
         raw_items = nested if nested is not None else [data]
     else:
         return ()
@@ -1801,6 +1803,22 @@ class SpecialistTaskDispatcher(SpecialistTaskExecutor):
                         ),
                         False,
                     )
+
+        if (
+            tool_name == "list_invoices"
+            and trusted_context.customer_id is None
+            and not call_arguments.get("customer_id")
+            and not call_arguments.get("ticket_id")
+            and request.dependency_structured_outputs
+        ):
+            dep_customer_ids = {
+                str(rec.get("customer_id")).strip()
+                for dep in request.dependency_structured_outputs
+                for rec in dep.records
+                if isinstance(rec, Mapping) and str(rec.get("customer_id") or "").strip()
+            }
+            if len(dep_customer_ids) == 1:
+                call_arguments["customer_id"] = next(iter(dep_customer_ids))
 
         if tool_name == "issue_refund" and is_read_only_refund_inquiry(request.objective):
             return (

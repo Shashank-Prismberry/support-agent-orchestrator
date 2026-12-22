@@ -79,8 +79,9 @@ def _evaluate_task_condition(
             f"Skipped because dependency '{cond.source_task_id}' did not succeed.",
         )
 
+    has_output = bool(dep_result.structured_outputs or dep_result.evidence)
     if cond.kind == "non_empty_output":
-        if dep_result.is_empty_result or not dep_result.structured_outputs:
+        if dep_result.is_empty_result or not has_output:
             return (
                 "not_satisfied",
                 f"Skipped because '{cond.source_task_id}' returned no matching records.",
@@ -88,7 +89,7 @@ def _evaluate_task_condition(
         return "satisfied", None
 
     if cond.kind == "empty_output":
-        if dep_result.is_empty_result or not dep_result.structured_outputs:
+        if dep_result.is_empty_result or not has_output:
             return "satisfied", None
         return (
             "not_satisfied",

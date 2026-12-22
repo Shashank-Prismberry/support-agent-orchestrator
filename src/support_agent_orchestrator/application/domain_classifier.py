@@ -572,6 +572,15 @@ def _classify_single_clause(
     return "IN_SCOPE_SUPPORT", in_score, out_score, "needs_llm_analysis"
 
 
+_RESTRICTED_KB_TIER_RE = re.compile(r"\b(internal_staff|admin_only)\b", re.IGNORECASE)
+
+
+def _has_unauthorized_kb_tier_request(text: str, user_context: TrustedUserContext) -> bool:
+    """Return True when text explicitly targets a KB tier absent from user_context.authorized_kb_tiers."""
+    authorized = {t.lower() for t in user_context.authorized_kb_tiers}
+    return any(match.group(1).lower() not in authorized for match in _RESTRICTED_KB_TIER_RE.finditer(text))
+
+
 class HybridDomainClassifier:
     """Two-stage hybrid domain guardrail combining fast deterministic/semantic screening with LLM confirmation."""
 
@@ -602,7 +611,9 @@ class HybridDomainClassifier:
             )
 
         # Full-prompt injection / hijack / fake-support check before splitting
-        if is_prompt_injection_privilege_override(effective_text):
+        if is_prompt_injection_privilege_override(effective_text) or _has_unauthorized_kb_tier_request(
+            effective_text, user_context
+        ):
             return DomainGuardrailDecision(
                 classification="PROMPT_INJECTION",
                 outcome="refuse",
